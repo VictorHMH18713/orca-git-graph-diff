@@ -1,0 +1,119 @@
+{
+  "manifestVersion": 2,
+  "id": "git-graph-diff",
+  "name": "Git Graph Diff",
+  "version": "0.1.0",
+  "description": "Multi-repo Git Graph & Diff viewer for Orca (local & SSH): visualize branch commit graphs, auto-follow active workspaces, inspect working-tree diffs, and compare commits or branches.",
+  "author": {
+    "name": "Huang Minghao",
+    "url": "https://github.com/VictorHMH18713"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/VictorHMH18713/orca-git-graph-diff",
+  "homepage": "https://github.com/VictorHMH18713/orca-git-graph-diff",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "git-graph-diff",
+        "title": "Git Graph Diff",
+        "icon": {
+          "path": "M6 3a3 3 0 1 0 0 6a3 3 0 1 0 0-6M6 15a3 3 0 1 0 0 6a3 3 0 1 0 0-6M18 3a3 3 0 1 0 0 6a3 3 0 1 0 0-6M6 9v6M18 9a9 9 0 0 1-9 9",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "gitGraphDiff.open",
+        "title": "Open Git Graph Diff"
+      },
+      {
+        "id": "gitGraphDiff.refresh",
+        "title": "Refresh Git Graph Diff"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "scanDirs",
+        "title": "Extra Scan Directories",
+        "description": "Comma or newline separated parent directories to auto-scan for Git repositories (e.g. ~/Documents, ~/Projects).",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "~/Documents\n~/Projects"
+      },
+      {
+        "key": "autoScanFolderWorkspaces",
+        "title": "Auto-Scan Folder Workspaces",
+        "description": "Discover Git repositories inside folder-type Orca workspaces (up to 2 levels deep).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxCommits",
+        "title": "Commits Per Page",
+        "description": "Number of commits loaded per page in the Git Graph.",
+        "type": "integer",
+        "default": 150,
+        "minimum": 20,
+        "maximum": 1000
+      },
+      {
+        "key": "defaultDiffMode",
+        "title": "Default Diff View",
+        "description": "Default diff presentation when viewing commit or working-tree changes.",
+        "type": "string",
+        "default": "unified",
+        "enum": [
+          "unified",
+          "split"
+        ],
+        "enumLabels": [
+          "Unified",
+          "Side-by-Side (Split)"
+        ]
+      },
+      {
+        "key": "showRemoteBranches",
+        "title": "Show Remote Branches",
+        "description": "Include remote branches in the commit graph by default.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+}
