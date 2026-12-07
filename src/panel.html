@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,7 +11,7 @@
       <!-- Top Repo & Actions Bar -->
       <header class="topbar">
         <div class="repo-picker-wrap">
-          <button id="repo-picker-btn" class="repo-picker-btn" type="button" title="切换仓库">
+          <button id="repo-picker-btn" class="repo-picker-btn" type="button" title="Switch repository" data-i18n-title="repo.switch">
             <span class="repo-icon" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="6" cy="6" r="3"></circle>
@@ -22,30 +22,30 @@
               </svg>
             </span>
             <span id="repo-picker-host" class="repo-picker-host hidden"></span>
-            <span id="repo-picker-name" class="repo-picker-name">加载仓库中…</span>
+            <span id="repo-picker-name" class="repo-picker-name" data-i18n="repo.loading">Loading repositories…</span>
             <span id="repo-picker-branch" class="repo-picker-branch hidden"></span>
             <span id="repo-picker-dirty" class="repo-picker-dirty hidden"></span>
             <span class="chevron" aria-hidden="true">▾</span>
           </button>
 
           <!-- Repo Switcher Popover -->
-          <div id="repo-popover" class="popover hidden" role="dialog" aria-label="选择仓库">
+          <div id="repo-popover" class="popover hidden" role="dialog" aria-label="Select repository" data-i18n-aria-label="repo.select">
             <div class="popover-search-row">
-              <input id="repo-filter-input" class="input" type="text" placeholder="搜索仓库名称、SSH 主机或路径…" autocomplete="off" />
+              <input id="repo-filter-input" class="input" type="text" placeholder="Search by repository name, SSH host or path…" data-i18n-placeholder="repo.filterPlaceholder" autocomplete="off" />
             </div>
             <div id="repo-list" class="repo-list"></div>
             <div class="popover-add-wrap">
               <div class="popover-add-row">
-                <select id="repo-add-host" class="select repo-add-host" title="选择主机（本机或 SSH 服务器）">
-                  <option value="">本机</option>
+                <select id="repo-add-host" class="select repo-add-host" title="Choose a host (this machine or an SSH server)" data-i18n-title="repo.hostSelectTitle">
+                  <option value="" data-i18n="host.local">Local</option>
                 </select>
-                <input id="repo-add-input" class="input" type="text" placeholder="输入或选择目录路径（支持 Tab 补全）…" autocomplete="off" />
-                <button id="repo-add-btn" class="btn btn-primary btn-sm" type="button" disabled>添加</button>
+                <input id="repo-add-input" class="input" type="text" placeholder="Type or pick a directory path (Tab to complete)…" data-i18n-placeholder="repo.addPlaceholder" autocomplete="off" />
+                <button id="repo-add-btn" class="btn btn-primary btn-sm" type="button" data-i18n="action.add" disabled>Add</button>
               </div>
               <div id="repo-suggest-box" class="suggest-box hidden">
                 <div class="suggest-header">
                   <span id="repo-suggest-base" class="suggest-base"></span>
-                  <button id="repo-suggest-up" class="btn btn-ghost btn-xs" type="button" title="返回上一级目录">↑ 上一级</button>
+                  <button id="repo-suggest-up" class="btn btn-ghost btn-xs" type="button" title="Go to the parent directory" data-i18n-title="suggest.upTitle" data-i18n="suggest.up">↑ Up</button>
                 </div>
                 <div id="repo-suggest-list" class="suggest-list"></div>
               </div>
@@ -55,23 +55,23 @@
         </div>
 
         <div class="topbar-actions">
-          <button id="follow-toggle-btn" class="btn btn-ghost btn-sm active" type="button" title="跟随当前 Orca 对话 / 工作区自动切换仓库">
+          <button id="follow-toggle-btn" class="btn btn-ghost btn-sm active" type="button" title="Follow the active Orca conversation / workspace and switch repositories automatically" data-i18n-title="follow.title">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="10"></circle>
               <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon>
             </svg>
-            <span>跟随</span>
+            <span data-i18n="follow.label">Follow</span>
           </button>
-          <button id="compare-toggle-btn" class="btn btn-ghost btn-sm" type="button" title="对比任意分支或提交">
+          <button id="compare-toggle-btn" class="btn btn-ghost btn-sm" type="button" title="Compare any two branches or commits" data-i18n-title="compare.toggleTitle">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M16 3h5v5"></path>
               <path d="M8 21H3v-5"></path>
               <path d="M21 3l-7 7"></path>
               <path d="M3 21l7-7"></path>
             </svg>
-            <span>对比</span>
+            <span data-i18n="compare.label">Compare</span>
           </button>
-          <button id="refresh-btn" class="btn btn-ghost btn-icon" type="button" title="刷新仓库与提交记录">
+          <button id="refresh-btn" class="btn btn-ghost btn-icon" type="button" title="Refresh repositories and commits" data-i18n-title="refresh.title">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
               <path d="M21 3v6h-6"></path>
@@ -82,41 +82,41 @@
 
       <!-- Branch / Search Filter Bar -->
       <div class="filterbar">
-        <select id="branch-select" class="select branch-select" title="筛选分支">
-          <option value="__ALL__">全部分支</option>
+        <select id="branch-select" class="select branch-select" title="Filter by branch" data-i18n-title="branch.filterTitle">
+          <option value="__ALL__" data-i18n="branch.all">All branches</option>
         </select>
         <div class="search-wrap">
-          <input id="commit-search" class="input search-input" type="text" placeholder="搜索提交信息 / 作者 / SHA…" autocomplete="off" />
-          <button id="commit-search-clear" class="search-clear hidden" type="button" title="清除搜索">×</button>
+          <input id="commit-search" class="input search-input" type="text" placeholder="Search message / author / SHA…" data-i18n-placeholder="search.placeholder" autocomplete="off" />
+          <button id="commit-search-clear" class="search-clear hidden" type="button" title="Clear search" data-i18n-title="search.clear">×</button>
         </div>
-        <label class="remote-toggle" title="是否包含远程分支">
+        <label class="remote-toggle" title="Include remote branches" data-i18n-title="remote.title">
           <input id="remote-checkbox" type="checkbox" checked />
-          <span>远程</span>
+          <span data-i18n="remote.label">Remotes</span>
         </label>
       </div>
 
       <!-- Optional Ref-to-Ref Compare Bar -->
       <div id="compare-bar" class="compare-bar hidden">
         <div class="compare-bar-row">
-          <select id="compare-base-select" class="select compare-select" title="基准 Ref (Base)"></select>
-          <button id="compare-swap-btn" class="btn btn-ghost btn-icon-xs" type="button" title="交换对比方向">⇄</button>
-          <select id="compare-target-select" class="select compare-select" title="目标 Ref (Target)"></select>
+          <select id="compare-base-select" class="select compare-select" title="Base ref" data-i18n-title="compare.baseTitle"></select>
+          <button id="compare-swap-btn" class="btn btn-ghost btn-icon-xs" type="button" title="Swap the comparison direction" data-i18n-title="compare.swapTitle">⇄</button>
+          <select id="compare-target-select" class="select compare-select" title="Target ref" data-i18n-title="compare.targetTitle"></select>
         </div>
         <div class="compare-bar-row compare-bar-actions">
-          <label class="remote-toggle" title="使用三点对比 (merge-base...target)">
+          <label class="remote-toggle" title="Use a three-dot comparison (merge-base...target)" data-i18n-title="compare.threeDotTitle">
             <input id="compare-threedot" type="checkbox" />
-            <span>三点 (...)</span>
+            <span data-i18n="compare.threeDot">Three-dot (...)</span>
           </label>
           <div class="spacer"></div>
-          <button id="compare-run-btn" class="btn btn-primary btn-sm" type="button">查看 Diff</button>
-          <button id="compare-close-btn" class="btn btn-ghost btn-sm" type="button">关闭</button>
+          <button id="compare-run-btn" class="btn btn-primary btn-sm" type="button" data-i18n="compare.run">View diff</button>
+          <button id="compare-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="action.close">Close</button>
         </div>
       </div>
 
       <!-- Active Base Pin Banner (for Cmd/Ctrl+Click or Pin comparison) -->
       <div id="pin-banner" class="pin-banner hidden">
         <span id="pin-banner-text"></span>
-        <button id="pin-banner-cancel" class="btn btn-ghost btn-xs" type="button">取消</button>
+        <button id="pin-banner-cancel" class="btn btn-ghost btn-xs" type="button" data-i18n="action.cancel">Cancel</button>
       </div>
 
       <!-- Main Resizable Vertical Split -->
@@ -127,21 +127,21 @@
             <div id="graph-empty" class="empty-state hidden"></div>
             <div id="graph-rows" class="graph-rows"></div>
             <div id="graph-more-wrap" class="graph-more-wrap hidden">
-              <button id="graph-more-btn" class="btn btn-secondary btn-sm" type="button">加载更多提交</button>
+              <button id="graph-more-btn" class="btn btn-secondary btn-sm" type="button" data-i18n="graph.loadMore">Load more commits</button>
             </div>
           </div>
         </section>
 
         <!-- Horizontal Resizer -->
-        <div id="pane-resizer" class="pane-resizer" title="拖动调整高度">
+        <div id="pane-resizer" class="pane-resizer" title="Drag to resize" data-i18n-title="resizer.title">
           <div class="resizer-handle"></div>
         </div>
 
         <!-- Bottom: Details & Diff Viewer -->
         <section id="detail-pane" class="detail-pane">
           <div id="detail-empty" class="empty-state">
-            <div class="empty-title">选择一个提交或未提交变更</div>
-            <div class="empty-sub">点击上方提交查看改动与 Diff；按住 Cmd/Ctrl 点击两个提交可直接对比</div>
+            <div class="empty-title" data-i18n="detail.emptyTitle">Select a commit or the uncommitted changes</div>
+            <div class="empty-sub" data-i18n="detail.emptySub">Click a commit above to see its changes and diff; Cmd/Ctrl-click two commits to compare them directly</div>
           </div>
 
           <div id="detail-content" class="detail-content hidden">
@@ -152,26 +152,26 @@
                 <div id="detail-subtitle" class="detail-subtitle"></div>
               </div>
               <div class="detail-controls">
-                <div class="segmented" role="group" aria-label="Diff 视图模式">
+                <div class="segmented" role="group" aria-label="Diff view mode" data-i18n-aria-label="diff.modeLabel">
                   <button id="mode-unified-btn" class="seg-btn active" type="button" data-mode="unified">Unified</button>
                   <button id="mode-split-btn" class="seg-btn" type="button" data-mode="split">Split</button>
                 </div>
-                <button id="copy-diff-btn" class="btn btn-ghost btn-icon-sm" type="button" title="复制当前文件 Diff">
+                <button id="copy-diff-btn" class="btn btn-ghost btn-icon-sm" type="button" title="Copy the diff of this file" data-i18n-title="diff.copyTitle">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
                   </svg>
                 </button>
-                <button id="maximize-diff-btn" class="btn btn-ghost btn-icon-sm" type="button" title="展开 / 恢复 Diff 视图">⤢</button>
+                <button id="maximize-diff-btn" class="btn btn-ghost btn-icon-sm" type="button" title="Maximize / restore the diff view" data-i18n-title="diff.maximizeToggle">⤢</button>
               </div>
             </div>
 
             <!-- Working Tree Filter Tabs (only visible in uncommitted mode) -->
             <div id="wt-tabs" class="wt-tabs hidden">
-              <button class="wt-tab active" data-wt="all" type="button">全部</button>
-              <button class="wt-tab" data-wt="staged" type="button">已暂存</button>
-              <button class="wt-tab" data-wt="unstaged" type="button">未暂存</button>
-              <button class="wt-tab" data-wt="untracked" type="button">未跟踪</button>
+              <button class="wt-tab active" data-wt="all" type="button" data-i18n="wt.all">All</button>
+              <button class="wt-tab" data-wt="staged" type="button" data-i18n="wt.staged">Staged</button>
+              <button class="wt-tab" data-wt="unstaged" type="button" data-i18n="wt.unstaged">Unstaged</button>
+              <button class="wt-tab" data-wt="untracked" type="button" data-i18n="wt.untracked">Untracked</button>
             </div>
 
             <!-- Commit Body (optional) -->
@@ -181,11 +181,11 @@
             <div id="detail-body" class="detail-body">
               <aside id="files-pane" class="files-pane">
                 <div class="files-header">
-                  <span id="files-count" class="files-count">0 个文件</span>
+                  <span id="files-count" class="files-count"></span>
                   <span id="files-stats" class="files-stats"></span>
                 </div>
                 <div id="files-filter-wrap" class="files-filter-wrap hidden">
-                  <input id="files-filter-input" class="input input-xs" type="text" placeholder="筛选文件…" autocomplete="off" />
+                  <input id="files-filter-input" class="input input-xs" type="text" placeholder="Filter files…" data-i18n-placeholder="files.filterPlaceholder" autocomplete="off" />
                 </div>
                 <div id="files-list" class="files-list"></div>
               </aside>
@@ -194,11 +194,11 @@
                 <div id="diff-file-bar" class="diff-file-bar hidden">
                   <span id="diff-file-path" class="diff-file-path"></span>
                   <div class="diff-file-bar-actions">
-                    <button id="open-in-orca-btn" class="btn btn-ghost btn-xs hidden" type="button" title="在 Orca 编辑器中打开此文件">打开文件</button>
+                    <button id="open-in-orca-btn" class="btn btn-ghost btn-xs hidden" type="button" title="Open this file in the Orca editor" data-i18n-title="file.openTitle" data-i18n="file.open">Open file</button>
                   </div>
                 </div>
-                <div id="diff-truncated-banner" class="truncated-banner hidden">
-                  Diff 内容过大，已截断至前 650 KB 以保持流畅渲染。
+                <div id="diff-truncated-banner" class="truncated-banner hidden" data-i18n="diff.truncated">
+                  This diff is too large; it was truncated to the first 650 KB to keep rendering smooth.
                 </div>
                 <div id="diff-code-container" class="diff-code-container"></div>
               </div>
