@@ -15,6 +15,7 @@ import type {
   GitLogResult,
   PathSuggestResult,
   PathSuggestion,
+  RemoteErrorCode,
   RepoSource,
   RepoSummary,
   WorkingTreeSummary
@@ -172,6 +173,18 @@ function buildSshArgs(sshHost: string, remoteCommand: string): string[] {
     safeHost,
     remoteCommand
   ]
+}
+
+/**
+ * The `error` fields for a failed SSH call: its stderr, or else `fallback` together with an
+ * `errorCode`, so the panel can show the generic message in its own language.
+ */
+function sshFailure(
+  stderr: string,
+  fallback: string
+): { error: string; errorCode?: RemoteErrorCode } {
+  const text = stderr.trim()
+  return text ? { error: text } : { error: fallback, errorCode: 'ssh-unreachable' }
 }
 
 export function runSshCommand(
@@ -537,7 +550,7 @@ export async function getRepoSummary(
   const id = makeRepoId(repoPath, sshHost)
   const displayName =
     meta.name?.trim() || (sshHost ? posix.basename(repoPath) : basename(repoPath))
-  const hostLabel = sshHost ?? '本机'
+  const hostLabel = sshHost ?? 'local'
 
   let statusOut = ''
   let timeOut = ''
@@ -558,7 +571,8 @@ export async function getRepoSummary(
         source: meta.source,
         workspaceId: meta.workspaceId,
         hostLabel,
-        branch: '离线',
+        // Empty: the panel shows its own translated "Offline" label for an unreachable repo.
+        branch: '',
         headHash: null,
         isDirty: false,
         stagedCount: 0,
@@ -569,7 +583,7 @@ export async function getRepoSummary(
         isCustom: meta.isCustom,
         isPinned: meta.isPinned,
         lastCommitTime: null,
-        error: (res.stderr || 'SSH 连接失败').trim()
+        ...sshFailure(res.stderr, 'SSH connection failed')
       }
     }
     statusOut = idx >= 0 ? res.stdout.slice(0, idx) : res.stdout
@@ -1488,7 +1502,7 @@ async function suggestRemoteDirectories(
       baseDir: dirPart,
       sshHost,
       entries: [],
-      error: (res.stderr || `无法连接 SSH 主机 ${sshHost}`).trim()
+      ...sshFailure(res.stderr, `Cannot connect to SSH host ${sshHost}`)
     }
   }
 

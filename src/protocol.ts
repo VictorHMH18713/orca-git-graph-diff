@@ -1,3 +1,5 @@
+import type { LanguageSetting } from './i18n'
+
 export type RepoSource = 'orca-project' | 'orca-workspace' | 'scanned' | 'custom'
 
 export interface RepoTarget {
@@ -35,7 +37,12 @@ export interface RepoSummary extends RepoTarget {
   lastCommitTime: number | null
   /** Present if the remote host was unreachable during refresh */
   error?: string
+  /** Set when `error` is the worker's generic fallback, not real output: the panel translates it */
+  errorCode?: RemoteErrorCode
 }
+
+/** Why a remote call failed, when the worker has no better message than a generic one */
+export type RemoteErrorCode = 'ssh-unreachable'
 
 export interface PluginSettings {
   scanDirs: string
@@ -43,6 +50,8 @@ export interface PluginSettings {
   maxCommits: number
   defaultDiffMode: 'unified' | 'split'
   showRemoteBranches: boolean
+  /** Panel language: `auto` follows Orca's UI language */
+  language: LanguageSetting
 }
 
 export type RefKind = 'head' | 'branch' | 'remote' | 'tag'
@@ -161,6 +170,8 @@ export interface PathSuggestResult {
   sshHost: string | null
   entries: PathSuggestion[]
   error?: string
+  /** Set when `error` is the worker's generic fallback: the panel translates it */
+  errorCode?: RemoteErrorCode
 }
 
 export interface ReposListResult {

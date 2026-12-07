@@ -17,6 +17,7 @@ import {
   scanRemoteDirectoryForRepos,
   suggestDirectories
 } from './git'
+import { parseLanguageSetting } from './i18n'
 import type { PluginSettings, RepoSource, RepoSummary, ReposListResult, SshHostInfo } from './protocol'
 
 const CUSTOM_REPOS_KEY = 'customRepos'
@@ -224,7 +225,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         autoScanFolderWorkspaces,
         maxCommits,
         defaultDiffMode,
-        showRemoteBranches
+        showRemoteBranches,
+        language: parseLanguageSetting(raw?.language)
       }
     } catch {
       return {
@@ -232,7 +234,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         autoScanFolderWorkspaces: true,
         maxCommits: 150,
         defaultDiffMode: 'unified',
-        showRemoteBranches: true
+        showRemoteBranches: true,
+        language: 'auto'
       }
     }
   }
