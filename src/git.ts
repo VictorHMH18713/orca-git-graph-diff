@@ -15,6 +15,7 @@ import type {
   GitLogResult,
   PathSuggestResult,
   PathSuggestion,
+  RemoteErrorCode,
   RepoSource,
   RepoSummary,
   WorkingTreeSummary
@@ -174,11 +175,64 @@ function buildSshArgs(sshHost: string, remoteCommand: string): string[] {
   ]
 }
 
+/**
+ * The `error` fields for a failed SSH call: its stderr, or else `fallback` together with an
+ * `errorCode`, so the panel can show the generic message in its own language.
+ */
+function sshFailure(
+  stderr: string,
+  fallback: string
+): { error: string; errorCode?: RemoteErrorCode } {
+  const text = stderr.trim()
+  return text ? { error: text } : { error: fallback, errorCode: 'ssh-unreachable' }
+}
+
+/** How long a failed SSH connection is remembered before the host is tried again. */
+const SSH_UNREACHABLE_TTL_MS = 30_000
+/** ssh exits 255 for its own failures; these messages mean the host itself cannot be reached. */
+const SSH_UNREACHABLE_PATTERN =
+  /timed out|could not resolve hostname|connection refused|no route to host|network is unreachable|host key verification failed|permission denied \(/i
+
+const unreachableSshHosts = new Map<string, { until: number; stderr: string }>()
+
+/**
+ * A host that just failed to connect is not retried for a short while: every probe to an
+ * unreachable host waits out the connect timeout, and discovery makes many of them.
+ */
+function knownUnreachable(sshHost: string): string | null {
+  const entry = unreachableSshHosts.get(sshHost)
+  if (!entry) return null
+  if (entry.until <= Date.now()) {
+    unreachableSshHosts.delete(sshHost)
+    return null
+  }
+  return entry.stderr
+}
+
+function noteSshResult(sshHost: string, exitCode: number, stderr: string): void {
+  if (exitCode === 0) {
+    unreachableSshHosts.delete(sshHost)
+  } else if (exitCode === 255 && SSH_UNREACHABLE_PATTERN.test(stderr)) {
+    unreachableSshHosts.set(sshHost, { until: Date.now() + SSH_UNREACHABLE_TTL_MS, stderr })
+  }
+}
+
+/** Forget unreachable hosts, so the next command tries them again (the refresh button). */
+export function clearUnreachableSshHosts(): void {
+  unreachableSshHosts.clear()
+}
+
 export function runSshCommand(
   sshHost: string,
   remoteCommand: string,
   options?: { allowNonZero?: boolean; timeoutMs?: number }
 ): Promise<GitExecResult> {
+  const unreachable = knownUnreachable(sshHost)
+  if (unreachable !== null) {
+    return options?.allowNonZero
+      ? Promise.resolve({ stdout: '', stderr: unreachable, exitCode: 255 })
+      : Promise.reject(new Error(unreachable.trim() || 'ssh command failed'))
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       'ssh',
@@ -191,10 +245,12 @@ export function runSshCommand(
       },
       (err, stdout, stderr) => {
         if (!err) {
+          noteSshResult(sshHost, 0, '')
           resolvePromise({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 })
           return
         }
         const exitCode = typeof err.code === 'number' ? err.code : 1
+        noteSshResult(sshHost, exitCode, stderr ?? '')
         if (options?.allowNonZero) {
           resolvePromise({ stdout: stdout ?? '', stderr: stderr ?? err.message, exitCode })
           return
@@ -206,11 +262,58 @@ export function runSshCommand(
   })
 }
 
+const SSH_SECTION_SEP = '__ORCA_GG_SECTION_9c41__'
+
+/**
+ * Runs several shell snippets in one SSH round-trip and returns each one's stdout, in order.
+ * `sections` is shorter than `snippets` when the command was cut short; it is empty when the
+ * host could not be reached at all.
+ */
+async function runSshSections(
+  sshHost: string,
+  snippets: string[],
+  timeoutMs: number
+): Promise<{ sections: string[]; stderr: string }> {
+  if (snippets.length === 0) return { sections: [], stderr: '' }
+  const script = snippets.map((snippet) => `${snippet}; printf '\\n${SSH_SECTION_SEP}\\n'`).join('; ')
+  const res = await runSshCommand(sshHost, script, { allowNonZero: true, timeoutMs })
+  const parts = res.stdout.split(SSH_SECTION_SEP)
+  // Text after the last separator is not a section: the snippet it belongs to never finished.
+  return { sections: parts.slice(0, -1), stderr: res.stderr }
+}
+
+/** Runs `fn` over `items` with at most `limit` running at once; results keep the input order. */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const run = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run))
+  return results
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size))
+  return out
+}
+
 function runSshCommandBuffer(
   sshHost: string,
   remoteCommand: string,
   timeoutMs = SSH_TIMEOUT_MS
 ): Promise<{ stdout: Buffer; exitCode: number }> {
+  if (knownUnreachable(sshHost) !== null) {
+    return Promise.resolve({ stdout: Buffer.alloc(0), exitCode: 255 })
+  }
   return new Promise((resolvePromise) => {
     execFile(
       'ssh',
@@ -340,6 +443,45 @@ export async function resolveGitRoot(
   if (res.exitCode !== 0) return null
   const top = res.stdout.trim()
   return top ? resolve(top) : null
+}
+
+/** Local probes run a few at a time; remote ones share one SSH round-trip per this many paths. */
+const LOCAL_PROBE_CONCURRENCY = 8
+const REMOTE_ROOTS_PER_ROUND_TRIP = 40
+
+/**
+ * `resolveGitRoot` for many paths on one host. Remote paths are resolved in a single SSH
+ * round-trip per batch instead of one each, which also keeps the plugin well under OpenSSH's
+ * per-connection session limit.
+ */
+export async function resolveGitRoots(
+  paths: readonly string[],
+  sshHost?: string | null
+): Promise<Map<string, string | null>> {
+  const host = sshHost?.trim() || null
+  const unique = Array.from(new Set(paths))
+  const roots = new Map<string, string | null>()
+
+  if (!host) {
+    const resolved = await mapLimit(unique, LOCAL_PROBE_CONCURRENCY, (p) => resolveGitRoot(p, null))
+    unique.forEach((p, index) => roots.set(p, resolved[index]))
+    return roots
+  }
+
+  await Promise.all(
+    chunked(unique, REMOTE_ROOTS_PER_ROUND_TRIP).map(async (batch) => {
+      const snippets = batch.map(
+        (p) =>
+          `(cd -- ${shellQuoteRemotePath(p)} 2>/dev/null && LC_ALL=C git rev-parse --show-toplevel 2>/dev/null) || true`
+      )
+      const { sections } = await runSshSections(host, snippets, 12_000)
+      batch.forEach((p, index) => {
+        const top = sections[index]?.trim().split(/\r?\n/).pop()?.trim() ?? ''
+        roots.set(p, top ? normalizePosixPath(top) : null)
+      })
+    })
+  )
+  return roots
 }
 
 export function scanDirectoryForRepos(rootDir: string, maxDepth = 2, maxRepos = 60): string[] {
@@ -522,79 +664,51 @@ export function parseStatusPorcelainV2(output: string): {
   }
 }
 
-export async function getRepoSummary(
+export interface RepoSummaryMeta {
+  name?: string
+  source: RepoSource
+  workspaceId: string | null
+  sshHost?: string | null
+  isCustom: boolean
+  isPinned: boolean
+}
+
+const SUMMARY_TIME_MARKER = '__ORCA_GG_TIME__'
+const LOCAL_SUMMARY_CONCURRENCY = 8
+const REMOTE_SUMMARIES_PER_ROUND_TRIP = 20
+
+/** The fields of a summary that do not depend on git's answer. */
+function summaryIdentity(
   repoPath: string,
-  meta: {
-    name?: string
-    source: RepoSource
-    workspaceId: string | null
-    sshHost?: string | null
-    isCustom: boolean
-    isPinned: boolean
-  }
-): Promise<RepoSummary> {
+  meta: RepoSummaryMeta
+): Pick<
+  RepoSummary,
+  'id' | 'path' | 'sshHost' | 'name' | 'source' | 'workspaceId' | 'hostLabel' | 'isCustom' | 'isPinned'
+> {
   const sshHost = meta.sshHost?.trim() || null
-  const id = makeRepoId(repoPath, sshHost)
-  const displayName =
-    meta.name?.trim() || (sshHost ? posix.basename(repoPath) : basename(repoPath))
-  const hostLabel = sshHost ?? '本机'
-
-  let statusOut = ''
-  let timeOut = ''
-
-  if (sshHost) {
-    // Combine status + last commit timestamp into 1 SSH round-trip
-    const marker = '__ORCA_GG_TIME__'
-    const qPath = shellQuoteRemotePath(repoPath)
-    const cmd = `LC_ALL=C git -C ${qPath} -c core.quotepath=false status --porcelain=v2 --branch; printf '\\n${marker}\\n'; LC_ALL=C git -C ${qPath} log -1 --format=%ct 2>/dev/null || true`
-    const res = await runSshCommand(sshHost, cmd, { allowNonZero: true, timeoutMs: 12_000 })
-    const idx = res.stdout.indexOf(marker)
-    if (idx === -1 && res.exitCode !== 0) {
-      return {
-        id,
-        path: repoPath,
-        sshHost,
-        name: displayName,
-        source: meta.source,
-        workspaceId: meta.workspaceId,
-        hostLabel,
-        branch: '离线',
-        headHash: null,
-        isDirty: false,
-        stagedCount: 0,
-        unstagedCount: 0,
-        untrackedCount: 0,
-        ahead: 0,
-        behind: 0,
-        isCustom: meta.isCustom,
-        isPinned: meta.isPinned,
-        lastCommitTime: null,
-        error: (res.stderr || 'SSH 连接失败').trim()
-      }
-    }
-    statusOut = idx >= 0 ? res.stdout.slice(0, idx) : res.stdout
-    timeOut = idx >= 0 ? res.stdout.slice(idx + marker.length) : ''
-  } else {
-    const [statusRes, timeRes] = await Promise.all([
-      runGit(repoPath, ['status', '--porcelain=v2', '--branch'], { allowNonZero: true }),
-      runGit(repoPath, ['log', '-1', '--format=%ct'], { allowNonZero: true })
-    ])
-    statusOut = statusRes.stdout
-    timeOut = timeRes.stdout
-  }
-
-  const parsed = parseStatusPorcelainV2(statusOut)
-  const rawTime = Number.parseInt(timeOut.trim(), 10)
-  const lastCommitTime = Number.isFinite(rawTime) ? rawTime : null
-
   return {
-    id,
+    id: makeRepoId(repoPath, sshHost),
     path: repoPath,
     sshHost,
-    name: displayName,
+    name: meta.name?.trim() || (sshHost ? posix.basename(repoPath) : basename(repoPath)),
     source: meta.source,
     workspaceId: meta.workspaceId,
-    hostLabel,
+    hostLabel: sshHost ?? 'local',
+    isCustom: meta.isCustom,
+    isPinned: meta.isPinned
+  }
+}
+
+function summaryFromGit(
+  repoPath: string,
+  meta: RepoSummaryMeta,
+  statusOut: string,
+  timeOut: string
+): RepoSummary {
+  const parsed = parseStatusPorcelainV2(statusOut)
+  const rawTime = Number.parseInt(timeOut.trim(), 10)
+  return {
+    ...summaryIdentity(repoPath, meta),
     branch: parsed.branch,
     headHash: parsed.headHash,
     isDirty: parsed.stagedCount + parsed.unstagedCount + parsed.untrackedCount > 0,
@@ -603,10 +717,113 @@ export async function getRepoSummary(
     untrackedCount: parsed.untrackedCount,
     ahead: parsed.ahead,
     behind: parsed.behind,
-    isCustom: meta.isCustom,
-    isPinned: meta.isPinned,
-    lastCommitTime
+    lastCommitTime: Number.isFinite(rawTime) ? rawTime : null
   }
+}
+
+/** The summary of a remote repo whose host did not answer. */
+function unreachableSummary(repoPath: string, meta: RepoSummaryMeta, stderr: string): RepoSummary {
+  return {
+    ...summaryIdentity(repoPath, meta),
+    // Empty: the panel shows its own translated "Offline" label for an unreachable repo.
+    branch: '',
+    headHash: null,
+    isDirty: false,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    ahead: 0,
+    behind: 0,
+    lastCommitTime: null,
+    ...sshFailure(stderr, 'SSH connection failed')
+  }
+}
+
+/** Status, a marker, then the last commit time: one repo's summary in a single remote command. */
+function remoteSummarySnippet(repoPath: string): string {
+  const qPath = shellQuoteRemotePath(repoPath)
+  return `LC_ALL=C GIT_OPTIONAL_LOCKS=0 git -C ${qPath} -c core.quotepath=false status --porcelain=v2 --branch; printf '\\n${SUMMARY_TIME_MARKER}\\n'; LC_ALL=C git -C ${qPath} log -1 --format=%ct 2>/dev/null || true`
+}
+
+function splitSummaryOutput(output: string): { statusOut: string; timeOut: string } | null {
+  const idx = output.indexOf(SUMMARY_TIME_MARKER)
+  if (idx === -1) return null
+  return { statusOut: output.slice(0, idx), timeOut: output.slice(idx + SUMMARY_TIME_MARKER.length) }
+}
+
+export async function getRepoSummary(repoPath: string, meta: RepoSummaryMeta): Promise<RepoSummary> {
+  const sshHost = meta.sshHost?.trim() || null
+
+  if (sshHost) {
+    // Combine status + last commit timestamp into 1 SSH round-trip
+    const res = await runSshCommand(sshHost, remoteSummarySnippet(repoPath), {
+      allowNonZero: true,
+      timeoutMs: 12_000
+    })
+    const split = splitSummaryOutput(res.stdout)
+    if (!split && res.exitCode !== 0) return unreachableSummary(repoPath, meta, res.stderr)
+    return summaryFromGit(repoPath, meta, split?.statusOut ?? res.stdout, split?.timeOut ?? '')
+  }
+
+  // Why no optional locks: this status runs in the background for every listed repo, and must not
+  // hold `index.lock` while the person or an agent is committing in one of them.
+  const [statusRes, timeRes] = await Promise.all([
+    runGit(repoPath, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch'], {
+      allowNonZero: true
+    }),
+    runGit(repoPath, ['log', '-1', '--format=%ct'], { allowNonZero: true })
+  ])
+  return summaryFromGit(repoPath, meta, statusRes.stdout, timeRes.stdout)
+}
+
+/**
+ * `getRepoSummary` for many repos, in the input order (null where it failed). Local repos run a
+ * few at a time; remote ones are grouped by host and share one SSH round-trip per batch.
+ */
+export async function getRepoSummaries(
+  items: ReadonlyArray<{ path: string; meta: RepoSummaryMeta }>
+): Promise<Array<RepoSummary | null>> {
+  const results = new Array<RepoSummary | null>(items.length).fill(null)
+  const local: number[] = []
+  const byHost = new Map<string, number[]>()
+  items.forEach((item, index) => {
+    const host = item.meta.sshHost?.trim() || null
+    if (!host) {
+      local.push(index)
+      return
+    }
+    const list = byHost.get(host)
+    if (list) list.push(index)
+    else byHost.set(host, [index])
+  })
+
+  const localWork = mapLimit(local, LOCAL_SUMMARY_CONCURRENCY, async (index) => {
+    // A repo whose summary fails is left out of the list rather than failing all of them.
+    results[index] = await getRepoSummary(items[index].path, items[index].meta).catch(() => null)
+  })
+
+  const remoteWork = Array.from(byHost, ([host, indexes]) =>
+    Promise.all(
+      chunked(indexes, REMOTE_SUMMARIES_PER_ROUND_TRIP).map(async (batch) => {
+        const { sections, stderr } = await runSshSections(
+          host,
+          batch.map((index) => remoteSummarySnippet(items[index].path)),
+          12_000 + batch.length * 1_500
+        )
+        batch.forEach((index, position) => {
+          const { path, meta } = items[index]
+          const split = position < sections.length ? splitSummaryOutput(sections[position]) : null
+          // No section: the host was unreachable, or the batch was cut short before this repo.
+          results[index] = split
+            ? summaryFromGit(path, meta, split.statusOut, split.timeOut)
+            : unreachableSummary(path, meta, stderr)
+        })
+      })
+    )
+  )
+
+  await Promise.all([localWork, ...remoteWork])
+  return results
 }
 
 function parseNameStatusZ(
@@ -1488,7 +1705,7 @@ async function suggestRemoteDirectories(
       baseDir: dirPart,
       sshHost,
       entries: [],
-      error: (res.stderr || `无法连接 SSH 主机 ${sshHost}`).trim()
+      ...sshFailure(res.stderr, `Cannot connect to SSH host ${sshHost}`)
     }
   }
 

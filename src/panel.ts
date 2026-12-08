@@ -1,6 +1,18 @@
 import './protocol'
 import { buildSplitRows, parseUnifiedDiff, type ParsedDiffFile, type ParsedDiffLine } from './diff-parser'
 import { computeGraphLayout, GRAPH_PALETTE, type GraphEdge, type GraphRowLayout } from './graph-layout'
+import {
+  getLocale,
+  parseLanguageSetting,
+  pickLocale,
+  setLocale,
+  t,
+  tn,
+  translateDom,
+  type LanguageSetting,
+  type MessageKey,
+  type MessageParams
+} from './i18n'
 import type {
   BranchRef,
   ChangedFile,
@@ -209,6 +221,83 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;')
 }
 
+/** A translated string, escaped for `innerHTML`. */
+function th(key: MessageKey, params?: MessageParams): string {
+  return escapeHtml(t(key, params))
+}
+
+/** The title and detail lines of an empty state, as `innerHTML`; either may be omitted. */
+function emptyStateHtml(title: MessageKey | null, sub: MessageKey | null): string {
+  return (
+    (title ? `<div class="empty-title">${th(title)}</div>` : '') +
+    (sub ? `<div class="empty-sub">${th(sub)}</div>` : '')
+  )
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** The worker reports an unreachable SSH repo with an empty branch; show that as "Offline". */
+function repoBranchLabel(repo: RepoSummary): string {
+  return repo.branch || (repo.error ? t('repo.offline') : '')
+}
+
+/** The repo's error text; a generic worker fallback (`errorCode`) is shown translated. */
+function repoErrorText(repo: RepoSummary): string {
+  return repo.errorCode === 'ssh-unreachable' ? t('error.sshFailed') : (repo.error ?? '')
+}
+
+/* ===========================
+   Language
+   =========================== */
+
+/** BCP-47 tag passed to date formatting: Orca's own tag on `auto`, else the chosen language. */
+let dateLocale: string | undefined
+let staticTextTranslated = false
+/** Set once the first repo list has rendered: from then on a language switch re-renders. */
+let reposLoaded = false
+
+/** Orca's UI language; `navigator.language` (the OS language) on an Orca without `orca.locale`. */
+function hostLocaleTag(): string {
+  const tag = (orca as { locale?: unknown }).locale
+  return typeof tag === 'string' && tag ? tag : navigator.language
+}
+
+/** Shows the panel in the language `setting` asks for; cheap when nothing changed. */
+function applyLanguage(setting: LanguageSetting): void {
+  const hostTag = hostLocaleTag()
+  const changed = setLocale(pickLocale(setting, hostTag))
+  dateLocale = setting === 'auto' ? hostTag : setting
+  if (!changed && staticTextTranslated) return
+  staticTextTranslated = true
+
+  translateDom(document)
+  document.documentElement.lang = getLocale()
+  if (reposLoaded) {
+    rerenderForLanguage()
+  } else {
+    els.filesCount.textContent = tn('files.count', 0)
+  }
+}
+
+/** Redraws everything whose text is built in code, after `translateDom` reset the static text. */
+function rerenderForLanguage(): void {
+  renderFollowButton()
+  renderSshHostSelect()
+  renderRepoHeader()
+  if (!els.repoPopover.classList.contains('hidden')) {
+    renderRepoList()
+    renderPathSuggestions()
+  }
+  if (state.logData) renderBranchSelects(state.logData.branches, state.logData.tags)
+  renderGraph()
+  renderDetailHeader()
+  renderFilesList()
+  renderDiffView()
+  if (state.diffMaximized) els.maximizeDiffBtn.title = t('diff.restore')
+}
+
 function formatRelativeTime(unixSec: number): string {
   if (!unixSec) return ''
   const diffSec = Math.max(0, Math.floor(Date.now() / 1000) - unixSec)
@@ -227,9 +316,10 @@ function formatRelativeTime(unixSec: number): string {
 function formatDateTime(unixSec: number): string {
   if (!unixSec) return ''
   try {
-    return new Date(unixSec * 1000).toLocaleString()
+    return new Date(unixSec * 1000).toLocaleString(dateLocale)
   } catch {
-    return ''
+    // An Orca locale tag this runtime's Intl rejects: fall back to its default.
+    return new Date(unixSec * 1000).toLocaleString()
   }
 }
 
@@ -256,9 +346,7 @@ function applyTypography(typo: { fontSize?: number; lineHeight?: number } | null
 
 function renderFollowButton(): void {
   els.followToggleBtn.classList.toggle('active', state.followWorkspace)
-  els.followToggleBtn.title = state.followWorkspace
-    ? '已开启自动跟随：切换 Orca 对话/工作区时自动切换仓库（点击关闭）'
-    : '已关闭自动跟随（点击开启并同步到当前工作区）'
+  els.followToggleBtn.title = state.followWorkspace ? t('follow.onTitle') : t('follow.offTitle')
 }
 
 /* ===========================
@@ -271,7 +359,7 @@ function renderSshHostSelect(): void {
 
   const localOpt = document.createElement('option')
   localOpt.value = ''
-  localOpt.textContent = '本机'
+  localOpt.textContent = t('host.local')
   els.repoAddHost.appendChild(localOpt)
 
   for (const h of state.sshHosts) {
@@ -291,7 +379,7 @@ function renderRepoHeader(): void {
   const repo = getSelectedRepo()
   if (!repo) {
     els.repoPickerHost.classList.add('hidden')
-    els.repoPickerName.textContent = state.repos.length === 0 ? '未发现 Git 仓库 (点击添加)' : '选择仓库'
+    els.repoPickerName.textContent = state.repos.length === 0 ? t('repo.noneFound') : t('repo.select')
     els.repoPickerBranch.classList.add('hidden')
     els.repoPickerDirty.classList.add('hidden')
     return
@@ -307,7 +395,7 @@ function renderRepoHeader(): void {
   els.repoPickerName.textContent = repo.name
   els.repoPickerBtn.title = repo.sshHost ? `SSH ${repo.sshHost}:${repo.path}` : repo.path
 
-  els.repoPickerBranch.textContent = repo.branch
+  els.repoPickerBranch.textContent = repoBranchLabel(repo)
   els.repoPickerBranch.classList.remove('hidden')
 
   const dirtyTotal = repo.stagedCount + repo.unstagedCount + repo.untrackedCount
@@ -333,7 +421,9 @@ function renderRepoItem(repo: RepoSummary): HTMLElement {
     const hostPill = document.createElement('span')
     hostPill.className = `repo-host-pill${repo.error ? ' offline' : ''}`
     hostPill.textContent = repo.sshHost
-    hostPill.title = repo.error ? `SSH 离线: ${repo.error}` : `SSH 服务器: ${repo.sshHost}`
+    hostPill.title = repo.error
+      ? t('repo.sshOffline', { error: repoErrorText(repo) })
+      : t('repo.sshServer', { host: repo.sshHost })
     top.appendChild(hostPill)
   }
 
@@ -344,12 +434,12 @@ function renderRepoItem(repo: RepoSummary): HTMLElement {
 
   const branchEl = document.createElement('span')
   branchEl.className = 'repo-item-branch'
-  branchEl.textContent = repo.branch
+  branchEl.textContent = repoBranchLabel(repo)
   top.appendChild(branchEl)
 
   const pathEl = document.createElement('div')
   pathEl.className = 'repo-item-path'
-  pathEl.textContent = repo.error ? `${repo.path} · ${repo.error}` : repo.path
+  pathEl.textContent = repo.error ? `${repo.path} · ${repoErrorText(repo)}` : repo.path
 
   main.appendChild(top)
   main.appendChild(pathEl)
@@ -362,7 +452,11 @@ function renderRepoItem(repo: RepoSummary): HTMLElement {
     const dirty = document.createElement('span')
     dirty.className = 'repo-dirty-pill'
     dirty.textContent = `${dirtyTotal}`
-    dirty.title = `已暂存 ${repo.stagedCount} / 未暂存 ${repo.unstagedCount} / 未跟踪 ${repo.untrackedCount}`
+    dirty.title = t('repo.dirtyTitle', {
+      staged: repo.stagedCount,
+      unstaged: repo.unstagedCount,
+      untracked: repo.untrackedCount
+    })
     badges.appendChild(dirty)
   }
 
@@ -380,7 +474,7 @@ function renderRepoItem(repo: RepoSummary): HTMLElement {
   pinBtn.type = 'button'
   pinBtn.className = `repo-action-btn${repo.isPinned ? ' pinned' : ''}`
   pinBtn.textContent = repo.isPinned ? '★' : '☆'
-  pinBtn.title = repo.isPinned ? '取消置顶' : '置顶此仓库'
+  pinBtn.title = repo.isPinned ? t('repo.unpin') : t('repo.pin')
   pinBtn.addEventListener('click', (e) => {
     e.stopPropagation()
     void togglePinRepo(repo.id)
@@ -392,7 +486,7 @@ function renderRepoItem(repo: RepoSummary): HTMLElement {
     rmBtn.type = 'button'
     rmBtn.className = 'repo-action-btn'
     rmBtn.textContent = '×'
-    rmBtn.title = '移除自定义仓库'
+    rmBtn.title = t('repo.removeCustom')
     rmBtn.addEventListener('click', (e) => {
       e.stopPropagation()
       void removeCustomRepo(repo.id)
@@ -422,11 +516,10 @@ function renderRepoList(): void {
   )
 
   if (filtered.length === 0) {
-    els.repoList.innerHTML = `<div class="empty-state"><div class="empty-sub">${
-      state.repos.length === 0
-        ? '暂未检测到 Git 仓库，请在下方选择本机或 SSH 服务器并输入仓库路径添加。'
-        : '没有匹配的仓库'
-    }</div></div>`
+    els.repoList.innerHTML = `<div class="empty-state">${emptyStateHtml(
+      null,
+      state.repos.length === 0 ? 'repo.emptyNone' : 'repo.emptyNoMatch'
+    )}</div>`
     return
   }
 
@@ -441,7 +534,7 @@ function renderRepoList(): void {
     if (showGroups) {
       const lbl = document.createElement('div')
       lbl.className = 'repo-group-label'
-      lbl.textContent = `SSH 服务器仓库 (${sshRepos.length})`
+      lbl.textContent = t('repo.groupSsh', { count: sshRepos.length })
       frag.appendChild(lbl)
     }
     for (const r of sshRepos) frag.appendChild(renderRepoItem(r))
@@ -451,7 +544,7 @@ function renderRepoList(): void {
     if (showGroups) {
       const lbl = document.createElement('div')
       lbl.className = 'repo-group-label'
-      lbl.textContent = `本机仓库 (${localRepos.length})`
+      lbl.textContent = t('repo.groupLocal', { count: localRepos.length })
       frag.appendChild(lbl)
     }
     for (const r of localRepos) frag.appendChild(renderRepoItem(r))
@@ -496,7 +589,7 @@ function renderPathSuggestions(): void {
 
   if (suggestLoading) {
     els.repoSuggestList.innerHTML = `<div class="suggest-empty">${
-      host ? `正在读取 ${escapeHtml(host)} 目录…` : '正在读取目录…'
+      host ? th('suggest.loadingHost', { host }) : th('suggest.loading')
     }</div>`
     return
   }
@@ -507,7 +600,7 @@ function renderPathSuggestions(): void {
   }
 
   if (suggestEntries.length === 0) {
-    els.repoSuggestList.innerHTML = '<div class="suggest-empty">当前路径下无匹配子目录</div>'
+    els.repoSuggestList.innerHTML = `<div class="suggest-empty">${th('suggest.empty')}</div>`
     return
   }
 
@@ -536,7 +629,7 @@ function renderPathSuggestions(): void {
       const quickAdd = document.createElement('button')
       quickAdd.type = 'button'
       quickAdd.className = 'btn btn-primary btn-xs'
-      quickAdd.textContent = '添加'
+      quickAdd.textContent = t('action.add')
       quickAdd.addEventListener('click', (e) => {
         e.stopPropagation()
         els.repoAddInput.value = entry.path
@@ -547,7 +640,7 @@ function renderPathSuggestions(): void {
     } else {
       const arrow = document.createElement('span')
       arrow.className = 'suggest-arrow'
-      arrow.textContent = '进入'
+      arrow.textContent = t('suggest.enter')
       row.appendChild(arrow)
     }
 
@@ -600,7 +693,10 @@ async function fetchPathSuggestions(immediate = false): Promise<void> {
       if (seq !== suggestRequestSeq) return
       suggestBaseDir = res.baseDir
       suggestEntries = res.entries
-      suggestError = res.error ?? null
+      suggestError =
+        res.errorCode === 'ssh-unreachable' && sshHost
+          ? t('error.sshHostUnreachable', { host: sshHost })
+          : (res.error ?? null)
       suggestActiveIdx = suggestEntries.length > 0 ? 0 : -1
     } catch (err) {
       if (seq !== suggestRequestSeq) return
@@ -638,12 +734,12 @@ function renderBranchSelects(branches: BranchRef[], tags: string[]): void {
 
   const allOpt = document.createElement('option')
   allOpt.value = '__ALL__'
-  allOpt.textContent = '全部分支'
+  allOpt.textContent = t('branch.all')
   els.branchSelect.appendChild(allOpt)
 
   const headOpt = document.createElement('option')
   headOpt.value = 'HEAD'
-  headOpt.textContent = '当前 HEAD'
+  headOpt.textContent = t('branch.currentHead')
   els.branchSelect.appendChild(headOpt)
 
   const locals = branches.filter((b) => b.kind === 'branch')
@@ -651,7 +747,7 @@ function renderBranchSelects(branches: BranchRef[], tags: string[]): void {
 
   if (locals.length > 0) {
     const grp = document.createElement('optgroup')
-    grp.label = '本地分支'
+    grp.label = t('branch.local')
     for (const b of locals) {
       const opt = document.createElement('option')
       opt.value = b.name
@@ -663,7 +759,7 @@ function renderBranchSelects(branches: BranchRef[], tags: string[]): void {
 
   if (remotes.length > 0) {
     const grp = document.createElement('optgroup')
-    grp.label = '远程分支'
+    grp.label = t('branch.remote')
     for (const b of remotes) {
       const opt = document.createElement('option')
       opt.value = b.name
@@ -683,7 +779,7 @@ function renderBranchSelects(branches: BranchRef[], tags: string[]): void {
     if (includeWorking) {
       const wtOpt = document.createElement('option')
       wtOpt.value = '__WORKING__'
-      wtOpt.textContent = 'Working Tree (工作区)'
+      wtOpt.textContent = t('compare.workingTree')
       select.appendChild(wtOpt)
     }
     const headO = document.createElement('option')
@@ -808,7 +904,7 @@ function renderPinBanner(): void {
     return
   }
   const short = state.pinnedBaseHash.slice(0, 7)
-  els.pinBannerText.textContent = `对比基准: ${short} — 点击任意其他提交即可查看双点 Diff`
+  els.pinBannerText.textContent = t('pin.banner', { hash: short })
   els.pinBanner.classList.remove('hidden')
 }
 
@@ -822,15 +918,14 @@ function renderGraph(): void {
     if (state.loadingLog) {
       const repo = getSelectedRepo()
       els.graphEmpty.innerHTML = `<div class="empty-sub">${
-        repo?.sshHost ? `正在通过 SSH (${escapeHtml(repo.sshHost)}) 加载提交历史…` : '正在加载提交历史…'
+        repo?.sshHost ? th('graph.loadingSsh', { host: repo.sshHost }) : th('graph.loading')
       }</div>`
     } else if (state.logError) {
-      els.graphEmpty.innerHTML = `<div class="empty-title">加载 Git 历史失败</div><div class="empty-sub">${escapeHtml(
+      els.graphEmpty.innerHTML = `${emptyStateHtml('graph.loadFailed', null)}<div class="empty-sub">${escapeHtml(
         state.logError
       )}</div>`
     } else {
-      els.graphEmpty.innerHTML =
-        '<div class="empty-title">未选择 Git 仓库</div><div class="empty-sub">请点击左上角选择或添加本地 / SSH 仓库</div>'
+      els.graphEmpty.innerHTML = emptyStateHtml('graph.noRepoTitle', 'graph.noRepoSub')
     }
     return
   }
@@ -844,8 +939,8 @@ function renderGraph(): void {
     els.graphMoreWrap.classList.add('hidden')
     els.graphEmpty.classList.remove('hidden')
     els.graphEmpty.innerHTML = state.searchQuery
-      ? '<div class="empty-title">没有匹配的提交</div><div class="empty-sub">尝试调整搜索关键字或切换分支筛选</div>'
-      : '<div class="empty-title">此仓库暂无提交记录</div><div class="empty-sub">当前为初始空仓库，且工作区没有改动</div>'
+      ? emptyStateHtml('graph.noMatchTitle', 'graph.noMatchSub')
+      : emptyStateHtml('graph.noCommitsTitle', 'graph.noCommitsSub')
     return
   }
 
@@ -883,9 +978,9 @@ function renderGraph(): void {
       const subject = document.createElement('span')
       subject.className = 'commit-subject'
       const parts: string[] = []
-      if (log.workingTree.stagedCount > 0) parts.push(`已暂存 ${log.workingTree.stagedCount}`)
-      if (log.workingTree.unstagedCount > 0) parts.push(`未暂存 ${log.workingTree.unstagedCount}`)
-      if (log.workingTree.untrackedCount > 0) parts.push(`未跟踪 ${log.workingTree.untrackedCount}`)
+      if (log.workingTree.stagedCount > 0) parts.push(`${t('wt.staged')} ${log.workingTree.stagedCount}`)
+      if (log.workingTree.unstagedCount > 0) parts.push(`${t('wt.unstaged')} ${log.workingTree.unstagedCount}`)
+      if (log.workingTree.untrackedCount > 0) parts.push(`${t('wt.untracked')} ${log.workingTree.untrackedCount}`)
       subject.textContent = `Uncommitted Changes (${wtTotal})`
       subject.title = parts.join(' · ')
       mainCell.appendChild(subject)
@@ -931,7 +1026,7 @@ function renderGraph(): void {
 
       const subject = document.createElement('span')
       subject.className = 'commit-subject'
-      subject.textContent = commit.subject || '(无提交说明)'
+      subject.textContent = commit.subject || t('commit.noMessage')
       subject.title = `${commit.subject}\n${commit.hash}\n${commit.authorName} · ${formatDateTime(
         commit.authorDate
       )}`
@@ -963,15 +1058,15 @@ function renderGraph(): void {
       const pinBtn = document.createElement('button')
       pinBtn.type = 'button'
       pinBtn.className = 'row-pin-btn'
-      pinBtn.textContent = state.pinnedBaseHash === commit.hash ? '取消基准' : '对比'
-      pinBtn.title = '设为对比基准，然后点击另一提交查看 Diff'
+      pinBtn.textContent = state.pinnedBaseHash === commit.hash ? t('pin.unset') : t('pin.set')
+      pinBtn.title = t('pin.setTitle')
       pinBtn.addEventListener('click', (e) => {
         e.stopPropagation()
         if (state.pinnedBaseHash === commit.hash) {
           state.pinnedBaseHash = null
         } else {
           state.pinnedBaseHash = commit.hash
-          showToast(`已设为对比基准 ${commit.shortHash}，请点击目标提交`)
+          showToast(t('pin.setToast', { hash: commit.shortHash }))
         }
         renderGraph()
       })
@@ -989,7 +1084,7 @@ function renderGraph(): void {
           }
           state.pinnedBaseHash = commit.hash
           renderGraph()
-          showToast(`已设为对比基准 ${commit.shortHash}，请点击目标提交`)
+          showToast(t('pin.setToast', { hash: commit.shortHash }))
           return
         }
 
@@ -1011,7 +1106,7 @@ function renderGraph(): void {
   els.graphRows.appendChild(frag)
   els.graphMoreWrap.classList.toggle('hidden', !log.hasMore)
   els.graphMoreBtn.disabled = state.loadingMore
-  els.graphMoreBtn.textContent = state.loadingMore ? '加载中…' : '加载更多提交'
+  els.graphMoreBtn.textContent = state.loadingMore ? t('common.loading') : t('graph.loadMore')
 }
 
 /* ===========================
@@ -1049,7 +1144,7 @@ function renderDetailHeader(): void {
 
   if (state.detailMode === 'commit' && state.commitDetails) {
     const d = state.commitDetails
-    els.detailTitle.textContent = d.subject || '(无提交说明)'
+    els.detailTitle.textContent = d.subject || t('commit.noMessage')
     els.detailTitle.title = d.subject
 
     els.detailSubtitle.innerHTML = ''
@@ -1057,9 +1152,9 @@ function renderDetailHeader(): void {
     shaBtn.type = 'button'
     shaBtn.className = 'sha-chip'
     shaBtn.textContent = d.shortHash
-    shaBtn.title = `点击复制完整 SHA: ${d.hash}`
+    shaBtn.title = t('commit.copyShaTitle', { hash: d.hash })
     shaBtn.addEventListener('click', () => {
-      void copyText(d.hash, `已复制 SHA ${d.shortHash}`)
+      void copyText(d.hash, t('commit.shaCopied', { hash: d.shortHash }))
     })
     els.detailSubtitle.appendChild(shaBtn)
 
@@ -1069,14 +1164,14 @@ function renderDetailHeader(): void {
 
     if (d.parents.length > 0) {
       const parentLabel = document.createElement('span')
-      parentLabel.textContent = '父提交:'
+      parentLabel.textContent = t('commit.parents')
       els.detailSubtitle.appendChild(parentLabel)
       for (const p of d.parents) {
         const pBtn = document.createElement('button')
         pBtn.type = 'button'
         pBtn.className = 'sha-chip'
         pBtn.textContent = p.slice(0, 7)
-        pBtn.title = `跳转到父提交 ${p}`
+        pBtn.title = t('commit.gotoParent', { hash: p })
         pBtn.addEventListener('click', () => {
           void selectCommit(p)
         })
@@ -1093,34 +1188,44 @@ function renderDetailHeader(): void {
   } else if (state.detailMode === 'working' && state.logData) {
     const wt = state.logData.workingTree
     const total = wt.stagedCount + wt.unstagedCount + wt.untrackedCount
-    els.detailTitle.textContent = `未提交变更 (${total} 项)`
+    els.detailTitle.textContent = t('wt.title', { count: total })
     els.detailSubtitle.innerHTML = ''
     const sub = document.createElement('span')
-    sub.textContent = `分支 ${state.logData.currentBranch} · 已暂存 ${wt.stagedCount} / 未暂存 ${wt.unstagedCount} / 未跟踪 ${wt.untrackedCount}`
+    sub.textContent = t('wt.subtitle', {
+      branch: state.logData.currentBranch,
+      staged: wt.stagedCount,
+      unstaged: wt.unstagedCount,
+      untracked: wt.untrackedCount
+    })
     els.detailSubtitle.appendChild(sub)
     els.detailCommitBody.classList.add('hidden')
 
     for (const btn of Array.from(els.wtTabs.querySelectorAll<HTMLButtonElement>('.wt-tab'))) {
       const key = btn.dataset.wt as WorkingTreeFilter
       btn.classList.toggle('active', key === state.wtFilter)
-      if (key === 'all') btn.textContent = `全部 (${total})`
-      if (key === 'staged') btn.textContent = `已暂存 (${wt.stagedCount})`
-      if (key === 'unstaged') btn.textContent = `未暂存 (${wt.unstagedCount})`
-      if (key === 'untracked') btn.textContent = `未跟踪 (${wt.untrackedCount})`
+      if (key === 'all') btn.textContent = `${t('wt.all')} (${total})`
+      if (key === 'staged') btn.textContent = `${t('wt.staged')} (${wt.stagedCount})`
+      if (key === 'unstaged') btn.textContent = `${t('wt.unstaged')} (${wt.unstagedCount})`
+      if (key === 'untracked') btn.textContent = `${t('wt.untracked')} (${wt.untrackedCount})`
     }
   } else if (state.detailMode === 'compare' && state.compareSummary) {
     const c = state.compareSummary
-    els.detailTitle.textContent = `对比: ${c.baseLabel} ${c.threeDot ? '...' : '..'} ${c.targetLabel}`
+    els.detailTitle.textContent = t('compare.title', {
+      range: `${c.baseLabel} ${c.threeDot ? '...' : '..'} ${c.targetLabel}`
+    })
     els.detailSubtitle.innerHTML = ''
     const info = document.createElement('span')
-    info.textContent = `${c.files.length} 个变更文件 (+${c.totalAdditions} / -${c.totalDeletions})`
+    info.textContent = tn('compare.filesChanged', c.files.length, {
+      additions: c.totalAdditions,
+      deletions: c.totalDeletions
+    })
     els.detailSubtitle.appendChild(info)
 
     if (c.targetRef !== '__WORKING__') {
       const swapBtn = document.createElement('button')
       swapBtn.type = 'button'
       swapBtn.className = 'sha-chip'
-      swapBtn.textContent = '⇄ 反转方向'
+      swapBtn.textContent = t('compare.reverse')
       swapBtn.addEventListener('click', () => {
         void runCompare(c.targetRef, c.baseRef, c.threeDot)
       })
@@ -1142,7 +1247,7 @@ function renderFilesList(): void {
       )
     : files
 
-  els.filesCount.textContent = `${visibleFiles.length} 个文件`
+  els.filesCount.textContent = tn('files.count', visibleFiles.length)
   let totalAdd = 0
   let totalDel = 0
   for (const f of files) {
@@ -1153,7 +1258,7 @@ function renderFilesList(): void {
   els.filesFilterWrap.classList.toggle('hidden', files.length <= 5)
 
   if (visibleFiles.length === 0) {
-    els.filesList.innerHTML = '<div class="empty-state"><div class="empty-sub">无变更文件</div></div>'
+    els.filesList.innerHTML = `<div class="empty-state">${emptyStateHtml(null, 'files.empty')}</div>`
     return
   }
 
@@ -1191,7 +1296,12 @@ function renderFilesList(): void {
     if (f.section && state.wtFilter === 'all' && state.detailMode === 'working') {
       const tag = document.createElement('span')
       tag.className = 'file-sec-tag'
-      tag.textContent = f.section === 'staged' ? '暂存' : f.section === 'unstaged' ? '未暂存' : '新建'
+      tag.textContent =
+        f.section === 'staged'
+          ? t('file.tagStaged')
+          : f.section === 'unstaged'
+            ? t('file.tagUnstaged')
+            : t('file.tagNew')
       item.appendChild(tag)
     }
 
@@ -1249,8 +1359,7 @@ function renderDiffView(): void {
   if (!file) {
     els.diffFileBar.classList.add('hidden')
     els.diffTruncatedBanner.classList.add('hidden')
-    els.diffCodeContainer.innerHTML =
-      '<div class="empty-state"><div class="empty-sub">从左侧选择一个文件查看 Diff</div></div>'
+    els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(null, 'diff.selectFile')}</div>`
     return
   }
 
@@ -1264,35 +1373,38 @@ function renderDiffView(): void {
   els.diffTruncatedBanner.classList.toggle('hidden', !state.diffTruncated)
 
   if (state.loadingDiff) {
-    els.diffCodeContainer.innerHTML =
-      '<div class="empty-state"><div class="empty-sub">正在加载 Diff…</div></div>'
+    els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(null, 'diff.loading')}</div>`
     return
   }
 
   if (state.diffParsed.length === 0) {
     if (file.binary) {
-      els.diffCodeContainer.innerHTML =
-        '<div class="empty-state"><div class="empty-title">二进制文件</div><div class="empty-sub">暂不支持文本 Diff 预览</div></div>'
+      els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(
+        'diff.binaryTitle',
+        'diff.binaryNoPreview'
+      )}</div>`
     } else if (file.status === 'R') {
-      els.diffCodeContainer.innerHTML =
-        '<div class="empty-state"><div class="empty-title">纯重命名文件</div><div class="empty-sub">文件内容无变化</div></div>'
+      els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(
+        'diff.renameTitle',
+        'diff.renameSub'
+      )}</div>`
     } else {
-      els.diffCodeContainer.innerHTML =
-        '<div class="empty-state"><div class="empty-sub">无文本差异（可能是空文件、权限变动或子模块指针变更）</div></div>'
+      els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(null, 'diff.noTextDiff')}</div>`
     }
     return
   }
 
   const parsedFile = state.diffParsed[0]
   if (parsedFile.isBinary) {
-    els.diffCodeContainer.innerHTML =
-      '<div class="empty-state"><div class="empty-title">二进制文件</div><div class="empty-sub">二进制内容已变更</div></div>'
+    els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(
+      'diff.binaryTitle',
+      'diff.binaryChanged'
+    )}</div>`
     return
   }
 
   if (parsedFile.hunks.length === 0) {
-    els.diffCodeContainer.innerHTML =
-      '<div class="empty-state"><div class="empty-sub">无文本行差异</div></div>'
+    els.diffCodeContainer.innerHTML = `<div class="empty-state">${emptyStateHtml(null, 'diff.noLineDiff')}</div>`
     return
   }
 
@@ -1411,18 +1523,75 @@ function pickTargetRepoId(options: {
   return repos[0]?.id ?? null
 }
 
-async function loadRepos(
-  options: { preserveSelection?: boolean; preferActiveWorkspace?: boolean; forceRefresh?: boolean } = {},
-  retryCount = 0
-): Promise<void> {
+/** Why the refresh icon is spinning; it stops once none of these is left. */
+const busy = { repoLoads: 0, log: false, discovery: false }
+let discoveryTimer: number | null = null
+/** After a cached list that lacked the focused workspace's repo: follow it once discovery is in. */
+let followAfterDiscovery = false
+/**
+ * Counts the attempts to follow the focused workspace. Only the newest may move the selection:
+ * an answer to an older request describes an older focus, and must not pull the panel back.
+ */
+let followEpoch = 0
+
+/** The settings a commit log is loaded with; a log loaded under another key is out of date. */
+function logSettingsKey(): string {
+  return `${state.settings?.maxCommits ?? ''}|${state.includeRemotes}`
+}
+
+function renderBusy(): void {
+  els.refreshBtn.classList.toggle('spinning', busy.repoLoads > 0 || busy.log || busy.discovery)
+}
+
+/** Spins while the worker's background discovery runs; gives up if it never reports back. */
+function setDiscoveryBusy(on: boolean): void {
+  if (discoveryTimer !== null) window.clearTimeout(discoveryTimer)
+  discoveryTimer = on ? window.setTimeout(() => setDiscoveryBusy(false), 45_000) : null
+  busy.discovery = on
+  renderBusy()
+}
+
+interface LoadReposOptions {
+  preserveSelection?: boolean
+  preferActiveWorkspace?: boolean
+  /** Discover from scratch (the default); false shares a discovery that is already running */
+  forceRefresh?: boolean
+  /** Show the worker's cached list now; `repos.updated` (`discovered`) follows when it was old */
+  allowStale?: boolean
+  /** With `allowStale`: never start a discovery for this request (the answer to `discovered`) */
+  cacheOnly?: boolean
+  /** Leave the open repo's commit log as it is when the selection does not change */
+  keepLog?: boolean
+}
+
+async function loadRepos(options: LoadReposOptions = {}, retryCount = 0): Promise<void> {
   const preserveSelection = options.preserveSelection ?? true
   const preferActiveWorkspace = options.preferActiveWorkspace ?? state.followWorkspace
-  els.refreshBtn.classList.add('spinning')
+  const epoch = preferActiveWorkspace ? ++followEpoch : followEpoch
+  busy.repoLoads += 1
+  renderBusy()
+
+  // A full discovery can take seconds, and the open repo's log does not depend on it: reload the
+  // log now instead of after the list comes back.
+  let earlyLogRepoId: string | null = null
+  const earlyLogSettings = logSettingsKey()
+  if (!options.allowStale && preserveSelection && retryCount === 0 && getSelectedRepo()) {
+    earlyLogRepoId = state.selectedRepoId
+    void loadLog(false)
+  }
 
   try {
-    const res = await orca.plugin.request('repos.list', {
-      refresh: options.forceRefresh ?? true
-    })
+    const res = await orca.plugin.request(
+      'repos.list',
+      options.allowStale
+        ? { stale: true, revalidate: !options.cacheOnly }
+        : { refresh: options.forceRefresh ?? true }
+    )
+    if (res.stale) {
+      setDiscoveryBusy(true)
+    } else if (!options.allowStale || options.cacheOnly) {
+      setDiscoveryBusy(false)
+    }
     state.repos = res.repos
     state.sshHosts = res.sshHosts
     state.activeRepoId = res.activeRepoId
@@ -1433,19 +1602,34 @@ async function loadRepos(
     if (res.settings) {
       state.includeRemotes = res.settings.showRemoteBranches
       els.remoteCheckbox.checked = state.includeRemotes
+      // Also how a changed `language` setting arrives: the worker posts `repos.updated`.
+      applyLanguage(parseLanguageSetting(res.settings.language))
     }
+    reposLoaded = true
 
     const savedLastRaw = await orca.storage.get(STORAGE_LAST_REPO).catch(() => null)
     const savedLastId = typeof savedLastRaw === 'string' ? savedLastRaw : null
 
+    // A newer follow (another request, or a workspace switch applied meanwhile) outranks this
+    // answer: take its list, but leave the selection to the newer one.
+    const newest = epoch === followEpoch
     const targetId = pickTargetRepoId({
       repos: res.repos,
       activeRepoId: res.activeRepoId,
       activeFolderRepoIds: res.activeFolderRepoIds,
-      preferActiveWorkspace,
-      preserveSelection,
+      preferActiveWorkspace: preferActiveWorkspace && newest,
+      preserveSelection: preserveSelection || !newest,
       savedLastId
     })
+
+    // The cached list may predate the focused workspace: remember to follow it once discovery
+    // reports back, instead of leaving the panel on another repo.
+    if (res.stale) {
+      followAfterDiscovery =
+        preferActiveWorkspace &&
+        !res.repos.some((r) => r.id === res.activeRepoId) &&
+        !res.repos.some((r) => res.activeFolderRepoIds.includes(r.id))
+    }
 
     const switchedRepo = targetId !== state.selectedRepoId
     renderSshHostSelect()
@@ -1456,7 +1640,12 @@ async function loadRepos(
       state.selectedRepoId = targetId
       renderRepoHeader()
       if (!els.repoPopover.classList.contains('hidden')) renderRepoList()
-      await loadLog(false)
+      const logIsCurrent =
+        // The early reload stands unless this list brought settings the log depends on.
+        (earlyLogRepoId === targetId && earlyLogSettings === logSettingsKey()) ||
+        (options.keepLog && (state.logData !== null || state.loadingLog)) ||
+        (options.allowStale && state.loadingLog)
+      if (!logIsCurrent) await loadLog(false)
     } else {
       state.selectedRepoId = null
       state.logData = null
@@ -1472,9 +1661,10 @@ async function loadRepos(
       }, 400)
       return
     }
-    showToast(`加载仓库失败: ${msg}`)
+    showToast(t('error.loadRepos', { message: msg }))
   } finally {
-    els.refreshBtn.classList.remove('spinning')
+    busy.repoLoads -= 1
+    renderBusy()
   }
 }
 
@@ -1507,7 +1697,7 @@ async function selectRepo(repoId: string): Promise<void> {
 async function addCustomRepo(): Promise<void> {
   const path = els.repoAddInput.value.trim()
   if (!path) {
-    els.repoAddError.textContent = '请先输入或从下方提示中选择一个 Git 仓库目录'
+    els.repoAddError.textContent = t('repo.addPrompt')
     els.repoAddError.classList.remove('hidden')
     void fetchPathSuggestions(true)
     return
@@ -1525,8 +1715,8 @@ async function addCustomRepo(): Promise<void> {
     closeRepoPopover()
     showToast(
       res.repo.sshHost
-        ? `已添加 SSH 仓库: ${res.repo.sshHost} / ${res.repo.name}`
-        : `已添加仓库: ${res.repo.name}`
+        ? t('repo.addedSsh', { host: res.repo.sshHost, name: res.repo.name })
+        : t('repo.added', { name: res.repo.name })
     )
     await selectRepo(res.repo.id)
   } catch (err) {
@@ -1554,9 +1744,9 @@ async function removeCustomRepo(repoId: string): Promise<void> {
     }
     renderRepoHeader()
     renderRepoList()
-    showToast('已移除自定义仓库')
+    showToast(t('repo.removed'))
   } catch (err) {
-    showToast(`移除失败: ${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('error.remove', { message: errorMessage(err) }))
   }
 }
 
@@ -1566,7 +1756,7 @@ async function togglePinRepo(repoId: string): Promise<void> {
     state.repos = res.repos
     renderRepoList()
   } catch (err) {
-    showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('error.operation', { message: errorMessage(err) }))
   }
 }
 
@@ -1578,11 +1768,12 @@ async function loadLog(append: boolean): Promise<void> {
   if (append) {
     state.loadingMore = true
     els.graphMoreBtn.disabled = true
-    els.graphMoreBtn.textContent = '加载中…'
+    els.graphMoreBtn.textContent = t('common.loading')
   } else {
     state.loadingLog = true
     state.logError = null
-    els.refreshBtn.classList.add('spinning')
+    busy.log = true
+    renderBusy()
     renderGraph()
   }
 
@@ -1629,12 +1820,13 @@ async function loadLog(append: boolean): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err)
     state.logError = msg
     console.error('[git-graph-diff] git.log failed:', err)
-    showToast(`加载 Git 日志失败: ${msg}`)
+    showToast(t('error.loadLog', { message: msg }))
   } finally {
     if (seq === logRequestSeq) {
       state.loadingLog = false
       state.loadingMore = false
-      els.refreshBtn.classList.remove('spinning')
+      busy.log = false
+      renderBusy()
       renderGraph()
     }
   }
@@ -1700,7 +1892,7 @@ async function selectCommit(hash: string): Promise<void> {
     }
   } catch (err) {
     if (seq !== detailRequestSeq) return
-    showToast(`读取提交详情失败: ${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('error.commitDetails', { message: errorMessage(err) }))
   }
 }
 
@@ -1739,7 +1931,7 @@ async function runCompare(baseRef: string, targetRef: string, threeDot: boolean)
     }
   } catch (err) {
     if (seq !== detailRequestSeq) return
-    showToast(`对比失败: ${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('error.compare', { message: errorMessage(err) }))
   }
 }
 
@@ -1806,7 +1998,7 @@ async function selectFileForDiff(file: ChangedFile): Promise<void> {
     console.error('[git-graph-diff] git.diff failed:', err)
     state.diffRaw = ''
     state.diffParsed = []
-    showToast(`加载 Diff 失败: ${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('error.loadDiff', { message: errorMessage(err) }))
   } finally {
     if (seq === diffRequestSeq) {
       state.loadingDiff = false
@@ -1820,7 +2012,7 @@ async function copyText(text: string, okMsg: string): Promise<void> {
     await navigator.clipboard.writeText(text)
     showToast(okMsg)
   } catch {
-    showToast('复制失败（剪贴板不可用）')
+    showToast(t('error.copy'))
   }
 }
 
@@ -1974,10 +2166,10 @@ function bindEvents(): void {
     void orca.storage.set(STORAGE_FOLLOW_WS, state.followWorkspace).catch(() => {})
     renderFollowButton()
     if (state.followWorkspace) {
-      showToast('已开启自动跟随当前对话工作区')
-      void loadRepos({ preserveSelection: false, preferActiveWorkspace: true, forceRefresh: false })
+      showToast(t('follow.onToast'))
+      void loadRepos({ preserveSelection: false, preferActiveWorkspace: true, allowStale: true })
     } else {
-      showToast('已关闭自动跟随（手动切换仓库）')
+      showToast(t('follow.offToast'))
     }
   })
 
@@ -2000,7 +2192,7 @@ function bindEvents(): void {
     const base = els.compareBaseSelect.value
     const target = els.compareTargetSelect.value
     if (target === '__WORKING__') {
-      showToast('Working Tree 只能作为目标 (Target)')
+      showToast(t('compare.workingTargetOnly'))
       return
     }
     els.compareBaseSelect.value = target
@@ -2012,7 +2204,7 @@ function bindEvents(): void {
     const target = els.compareTargetSelect.value
     if (!base || !target) return
     if (base === target) {
-      showToast('请选择两个不同的分支或提交')
+      showToast(t('compare.pickTwo'))
       return
     }
     void runCompare(base, target, els.compareThreeDot.checked)
@@ -2075,17 +2267,17 @@ function bindEvents(): void {
 
   els.copyDiffBtn.addEventListener('click', () => {
     if (!state.diffRaw) {
-      showToast('当前没有可复制的 Diff 内容')
+      showToast(t('diff.nothingToCopy'))
       return
     }
-    void copyText(state.diffRaw, '已复制 Diff 补丁到剪贴板')
+    void copyText(state.diffRaw, t('diff.copied'))
   })
 
   els.maximizeDiffBtn.addEventListener('click', () => {
     state.diffMaximized = !state.diffMaximized
     els.workspaceSplit.classList.toggle('diff-maximized', state.diffMaximized)
     els.maximizeDiffBtn.textContent = state.diffMaximized ? '⤡' : '⤢'
-    els.maximizeDiffBtn.title = state.diffMaximized ? '恢复分屏视图' : '展开 Diff 视图'
+    els.maximizeDiffBtn.title = state.diffMaximized ? t('diff.restore') : t('diff.maximize')
   })
 
   els.filesFilterInput.addEventListener('input', () => {
@@ -2121,21 +2313,35 @@ function bindEvents(): void {
         filePath: state.selectedFile.path
       })
       if (!res.opened) {
-        showToast(res.reason || '无法在 Orca 中打开此文件')
+        showToast(res.reason || t('file.openFailed'))
       }
     } catch (err) {
-      showToast(`打开文件失败: ${err instanceof Error ? err.message : String(err)}`)
+      showToast(t('error.openFile', { message: errorMessage(err) }))
     }
   })
 
   // Worker notifications (including instant workspace switch!)
   orca.plugin.on('repos.updated', (payload) => {
+    if (payload.reason === 'discovered') {
+      // The discovery behind a cached list finished: take the new list, keep what is on screen.
+      const follow = followAfterDiscovery && state.followWorkspace
+      followAfterDiscovery = false
+      void loadRepos({
+        preserveSelection: true,
+        preferActiveWorkspace: follow,
+        allowStale: true,
+        cacheOnly: true,
+        keepLog: true
+      })
+      return
+    }
     if (payload.reason === 'workspace-changed') {
       if (!state.followWorkspace) return
       // Fast-path: if worker already knows the exact repo for the new conversation and we have it loaded, switch instantly!
       if (payload.activeRepoId && state.repos.some((r) => r.id === payload.activeRepoId)) {
         state.activeRepoId = payload.activeRepoId
         state.activeWorkspaceId = payload.activeWorkspaceId
+        followEpoch += 1
         if (state.selectedRepoId !== payload.activeRepoId) {
           void selectRepo(payload.activeRepoId)
         }
@@ -2145,7 +2351,7 @@ function bindEvents(): void {
       void loadRepos({
         preserveSelection: false,
         preferActiveWorkspace: true,
-        forceRefresh: false
+        allowStale: true
       })
       return
     }
@@ -2165,7 +2371,7 @@ function bindEvents(): void {
     void loadRepos({
       preserveSelection: false,
       preferActiveWorkspace: true,
-      forceRefresh: false
+      allowStale: true
     })
   })
 
@@ -2181,7 +2387,16 @@ function bindEvents(): void {
    =========================== */
 
 async function init(): Promise<void> {
+  // Before the first await, so the static text never shows in the wrong language.
+  applyLanguage('auto')
   bindEvents()
+
+  try {
+    const settings = (await orca.settings.get()) as Record<string, unknown> | null
+    applyLanguage(parseLanguageSetting(settings?.language))
+  } catch {
+    // Optional: stay on Orca's language
+  }
 
   try {
     if (orca.host.has('editor.readTypography')) {
@@ -2212,10 +2427,12 @@ async function init(): Promise<void> {
     // Optional
   }
 
+  // The worker answers from its last discovery when it has one, so the graph shows at once;
+  // it then discovers again in the background and posts `repos.updated` (`discovered`).
   await loadRepos({
     preserveSelection: false,
     preferActiveWorkspace: state.followWorkspace,
-    forceRefresh: true
+    allowStale: true
   })
 }
 

@@ -2,10 +2,12 @@ import { execFile } from 'node:child_process'
 import { posix, relative, resolve } from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
+  clearUnreachableSshHosts,
   getCommitDetails,
   getCompareSummary,
   getDiff,
   getGitLog,
+  getRepoSummaries,
   getRepoSummary,
   makeRepoId,
   normalizePosixPath,
@@ -13,10 +15,12 @@ import {
   parseUserRepoInput,
   readSshConfigHosts,
   resolveGitRoot,
+  resolveGitRoots,
   scanDirectoryForRepos,
   scanRemoteDirectoryForRepos,
   suggestDirectories
 } from './git'
+import { parseLanguageSetting } from './i18n'
 import type { PluginSettings, RepoSource, RepoSummary, ReposListResult, SshHostInfo } from './protocol'
 
 const CUSTOM_REPOS_KEY = 'customRepos'
@@ -24,6 +28,10 @@ const PINNED_REPOS_KEY = 'pinnedRepos'
 const PLUGIN_KEY = 'local.git-graph-diff'
 const PANEL_ID = 'git-graph-diff'
 const HOST_CACHE_TTL_MS = 15_000
+/** Where the last discovery is kept, so a reopened panel has a repo list to show at once. */
+const REPO_CACHE_KEY = 'cache.repos.v1'
+/** A cached discovery this recent is served as current, without starting another one. */
+const REPO_CACHE_FRESH_MS = 4_000
 
 interface RepoCandidate {
   id: string
@@ -41,6 +49,22 @@ interface WorkspaceBinding {
   workspaceRoot: string
   sshHost: string | null
   name: string
+}
+
+interface RepoWorkspaceLink {
+  workspaceId: string
+  workspaceRoot: string
+  sshHost: string | null
+  repoPath: string
+}
+
+/** One finished discovery, with what the worker needs to act on it after a restart. */
+interface DiscoverySnapshot {
+  /** `Date.now()` when the discovery finished */
+  at: number
+  result: ReposListResult
+  bindings: Array<[string, WorkspaceBinding]>
+  repoWorkspaces: Array<[string, RepoWorkspaceLink]>
 }
 
 interface OrcaHostEntry {
@@ -93,6 +117,15 @@ function normalizeStoredRepoId(raw: string): string {
   return makeRepoId(parsed.path, parsed.sshHost)
 }
 
+/** Reads a snapshot back from plugin storage; anything that is not one is ignored. */
+function parseSnapshot(value: unknown): DiscoverySnapshot | null {
+  if (!value || typeof value !== 'object') return null
+  const snap = value as Partial<DiscoverySnapshot>
+  if (typeof snap.at !== 'number' || !snap.result || !Array.isArray(snap.result.repos)) return null
+  if (!Array.isArray(snap.bindings) || !Array.isArray(snap.repoWorkspaces)) return null
+  return snap as DiscoverySnapshot
+}
+
 function runOrcaCliJson<T>(args: string[], timeoutMs = 5_000): Promise<T | null> {
   const cli = process.env.ORCA_CLI_COMMAND || 'orca'
   return new Promise((resolvePromise) => {
@@ -121,10 +154,7 @@ function tryOpenPanelViaCli(): Promise<boolean> {
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const repoWorkspaceMap = new Map<
-    string,
-    { workspaceId: string; workspaceRoot: string; sshHost: string | null; repoPath: string }
-  >()
+  const repoWorkspaceMap = new Map<string, RepoWorkspaceLink>()
   const workspaceBindingMap = new Map<string, WorkspaceBinding>()
 
   let cachedHostList: {
@@ -224,7 +254,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         autoScanFolderWorkspaces,
         maxCommits,
         defaultDiffMode,
-        showRemoteBranches
+        showRemoteBranches,
+        language: parseLanguageSetting(raw?.language)
       }
     } catch {
       return {
@@ -232,7 +263,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         autoScanFolderWorkspaces: true,
         maxCommits: 150,
         defaultDiffMode: 'unified',
-        showRemoteBranches: true
+        showRemoteBranches: true,
+        language: 'auto'
       }
     }
   }
@@ -263,26 +295,66 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await orca.storage.set(PINNED_REPOS_KEY, ids)
   }
 
-  async function discoverRepos(forceHosts = false): Promise<ReposListResult> {
-    const [settings, customList, pinnedList, hostResolution] = await Promise.all([
+  /** The focused Orca workspace, or nulls when Orca does not say. */
+  async function readActiveWorkspace(): Promise<{ id: string | null; name: string | null }> {
+    try {
+      const ctx = await orca.host.call('workspace.readContext')
+      return { id: ctx?.workspaceId ?? null, name: ctx?.displayName ?? null }
+    } catch {
+      return { id: null, name: null }
+    }
+  }
+
+  /** The binding for a workspace: by exact id, by id suffix (paired workspaces), then by name. */
+  function resolveActiveBinding(
+    workspaceId: string | null,
+    workspaceName: string | null
+  ): WorkspaceBinding | undefined {
+    let binding = workspaceId ? workspaceBindingMap.get(workspaceId) : undefined
+    if (!binding && workspaceId) {
+      // Some paired workspaces embed the remote id suffix inside workspaceId
+      for (const [key, candidate] of workspaceBindingMap) {
+        if (workspaceId.endsWith(key) || key.endsWith(workspaceId)) {
+          binding = candidate
+          break
+        }
+      }
+    }
+    if (!binding && workspaceName) {
+      for (const candidate of workspaceBindingMap.values()) {
+        if (candidate.name === workspaceName && candidate.directRepoId) {
+          binding = candidate
+          break
+        }
+      }
+    }
+    return binding
+  }
+
+  async function runDiscovery(forceHosts: boolean): Promise<ReposListResult> {
+    const [settings, customList, pinnedList, hostResolution, activeWorkspace] = await Promise.all([
       readSettings(),
       getCustomRepos(),
       getPinnedRepos(),
-      resolveOrcaHosts(forceHosts)
+      resolveOrcaHosts(forceHosts),
+      readActiveWorkspace()
     ])
     const { map: orcaHostMap, sshHosts, environments } = hostResolution
     const customSet = new Set(customList)
     const pinnedSet = new Set(pinnedList)
+    const activeWorkspaceId = activeWorkspace.id
+    const activeWorkspaceName = activeWorkspace.name
 
-    let activeWorkspaceId: string | null = null
-    let activeWorkspaceName: string | null = null
-    try {
-      const ctx = await orca.host.call('workspace.readContext')
-      activeWorkspaceId = ctx?.workspaceId ?? null
-      activeWorkspaceName = ctx?.displayName ?? null
-    } catch {
-      // Optional
-    }
+    // Each of these starts the Orca CLI, which is slow to launch: begin now, so they run while
+    // the workspaces and projects below are resolved, and collect the answers in step 2b.
+    const environmentListings = environments.map((env) => ({
+      env,
+      repos: runOrcaCliJson<{ repos?: OrcaCliRepo[] }>(['repo', 'list', '--environment', env.name], 4_500),
+      worktrees: runOrcaCliJson<{ worktrees?: OrcaCliWorktree[] }>(
+        ['worktree', 'list', '--environment', env.name],
+        4_500
+      )
+    }))
 
     const candidates = new Map<string, RepoCandidate>()
     const localFoldersToScan: Array<{ dir: string; workspaceIds: string[] }> = []
@@ -312,7 +384,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       workspaceId: string | null = null,
       workspaceRoot: string | null = null
     ): Promise<string | null> => {
-      const root = await resolveGitRoot(rawPath, sshHost)
+      const root = await cachedResolveGitRoot(rawPath, sshHost)
       if (!root) return null
       const id = makeRepoId(root, sshHost)
       const existing = candidates.get(id)
@@ -338,14 +410,50 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     // Deduplicate remote resolveGitRoot probes across multiple chats sharing the same folder (e.g. fib_simulation)
     const rootProbeCache = new Map<string, Promise<string | null>>()
+    const rootKey = (p: string, sshHost: string | null): string => `${sshHost ?? 'local'}::${p}`
+    // A repo root resolves to itself, so asking again about a root we were given needs no probe.
+    const rememberRoot = (root: string | null, sshHost: string | null): string | null => {
+      if (root && !rootProbeCache.has(rootKey(root, sshHost))) {
+        rootProbeCache.set(rootKey(root, sshHost), Promise.resolve(root))
+      }
+      return root
+    }
     const cachedResolveGitRoot = (p: string, sshHost: string | null): Promise<string | null> => {
-      const key = `${sshHost ?? 'local'}::${p}`
+      const key = rootKey(p, sshHost)
       let prom = rootProbeCache.get(key)
       if (!prom) {
-        prom = resolveGitRoot(p, sshHost)
+        prom = resolveGitRoot(p, sshHost).then((root) => rememberRoot(root, sshHost))
         rootProbeCache.set(key, prom)
       }
       return prom
+    }
+    // Resolves many paths before the loops below ask for them one by one: local ones in
+    // parallel, remote ones in a single SSH round-trip per host.
+    const warmRoots = async (
+      items: ReadonlyArray<{ path: string; sshHost: string | null }>
+    ): Promise<void> => {
+      const byHost = new Map<string | null, string[]>()
+      for (const { path, sshHost } of items) {
+        if (rootProbeCache.has(rootKey(path, sshHost))) continue
+        const list = byHost.get(sshHost)
+        if (list) {
+          if (!list.includes(path)) list.push(path)
+        } else {
+          byHost.set(sshHost, [path])
+        }
+      }
+      await Promise.all(
+        Array.from(byHost, async ([sshHost, paths]) => {
+          const pending = resolveGitRoots(paths, sshHost).catch(() => new Map<string, string | null>())
+          for (const path of paths) {
+            rootProbeCache.set(
+              rootKey(path, sshHost),
+              pending.then((roots) => rememberRoot(roots.get(path) ?? null, sshHost))
+            )
+          }
+          await pending
+        })
+      )
     }
 
     const resolveHostForItem = (hostId: string | null | undefined): { ok: boolean; sshHost: string | null } => {
@@ -359,6 +467,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (orca.host.has('workspace.list')) {
       try {
         const wsRes = await orca.host.call('workspace.list')
+        await warmRoots(
+          wsRes.workspaces.flatMap((ws) => {
+            const hostInfo = resolveHostForItem(ws.hostId)
+            if (!ws.path || !hostInfo.ok) return []
+            const sshHost = hostInfo.sshHost
+            return [{ sshHost, path: sshHost ? normalizePosixPath(ws.path) : resolve(ws.path) }]
+          })
+        )
         const localFolderGroup = new Map<string, string[]>()
         const remoteFolderGroup = new Map<string, { sshHost: string; dir: string; workspaceIds: string[] }>()
 
@@ -421,6 +537,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (orca.host.has('project.list')) {
       try {
         const projRes = await orca.host.call('project.list')
+        await warmRoots(
+          projRes.projects.flatMap((proj) => {
+            const hostInfo = resolveHostForItem(proj.hostId)
+            if (!proj.path || !hostInfo.ok) return []
+            const sshHost = hostInfo.sshHost
+            return [{ sshHost, path: sshHost ? normalizePosixPath(proj.path) : resolve(proj.path) }]
+          })
+        )
         for (const proj of projRes.projects) {
           if (!proj.path) continue
           const hostInfo = resolveHostForItem(proj.hostId)
@@ -456,20 +580,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // 2b. Paired remote Orca environments (e.g. SSH-tunneled runtimes like home-wsl2)
     //     Query `orca repo list --environment <name>` & `orca worktree list --environment <name>`
     //     so remote repos & conversations appear automatically even when local workspace.list omits them.
-    if (environments.length > 0) {
+    if (environmentListings.length > 0) {
       await Promise.all(
-        environments.map(async (env) => {
-          const [envReposRes, envWtRes] = await Promise.all([
-            runOrcaCliJson<{ repos?: OrcaCliRepo[] }>(['repo', 'list', '--environment', env.name], 4_500),
-            runOrcaCliJson<{ worktrees?: OrcaCliWorktree[] }>(
-              ['worktree', 'list', '--environment', env.name],
-              4_500
-            )
-          ])
+        environmentListings.map(async ({ env, repos, worktrees }) => {
+          const [envReposRes, envWtRes] = await Promise.all([repos, worktrees])
 
           const sshHost = env.name
           const envRepos = envReposRes?.repos ?? []
           const envWorktrees = envWtRes?.worktrees ?? []
+          await warmRoots(
+            [...envWorktrees, ...envRepos]
+              .filter((item) => Boolean(item.path))
+              .map((item) => ({ sshHost, path: normalizePosixPath(item.path) }))
+          )
 
           for (const wt of envWorktrees) {
             if (!wt.path) continue
@@ -555,6 +678,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (scannedLocal.has(normalized)) continue
       scannedLocal.add(normalized)
       const discovered = scanDirectoryForRepos(normalized, 2, 40)
+      await warmRoots(discovered.map((path) => ({ path, sshHost: null })))
       const primaryWsId = item.workspaceIds[0] ?? null
       for (const repoDir of discovered) {
         const repoId = await addCandidate(
@@ -582,6 +706,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (scannedRemote.has(key)) return
         scannedRemote.add(key)
         const discovered = await scanRemoteDirectoryForRepos(item.sshHost, item.dir, 2, 30)
+        await warmRoots(discovered.map((path) => ({ path, sshHost: item.sshHost })))
         const primaryWsId = item.workspaceIds[0] ?? null
         for (const repoDir of discovered) {
           const repoId = await addCandidate(
@@ -603,6 +728,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
 
     // 4. Custom saved repositories (local + SSH)
+    await warmRoots(customList.map((storedId) => parseRepoId(storedId)))
     await Promise.all(
       customList.map(async (storedId) => {
         const parsed = parseRepoId(storedId)
@@ -641,39 +767,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     // Determine active repo from focused workspace (try exact workspaceId, or fallback by displayName match)
-    let activeBinding = activeWorkspaceId ? workspaceBindingMap.get(activeWorkspaceId) : undefined
-    if (!activeBinding && activeWorkspaceId) {
-      // Some paired workspaces embed the remote id suffix inside workspaceId
-      for (const [key, binding] of workspaceBindingMap) {
-        if (activeWorkspaceId.endsWith(key) || key.endsWith(activeWorkspaceId)) {
-          activeBinding = binding
-          break
-        }
-      }
-    }
-    if (!activeBinding && activeWorkspaceName) {
-      for (const binding of workspaceBindingMap.values()) {
-        if (binding.name === activeWorkspaceName && binding.directRepoId) {
-          activeBinding = binding
-          break
-        }
-      }
-    }
+    const activeBinding = resolveActiveBinding(activeWorkspaceId, activeWorkspaceName)
     const activeRepoId = activeBinding?.directRepoId ?? null
     const activeFolderRepoIds = activeBinding?.folderRepoIds ?? []
 
-    // Fetch git summaries in parallel
-    const summaries = await Promise.all(
-      Array.from(candidates.values()).map((cand) =>
-        getRepoSummary(cand.path, {
+    // Fetch git summaries: local repos a few at a time, remote ones in one round-trip per host
+    const summaries = await getRepoSummaries(
+      Array.from(candidates.values()).map((cand) => ({
+        path: cand.path,
+        meta: {
           name: cand.name,
           source: cand.source,
           workspaceId: cand.workspaceId,
           sshHost: cand.sshHost,
           isCustom: customSet.has(cand.id),
           isPinned: pinnedSet.has(cand.id)
-        }).catch(() => null)
-      )
+        }
+      }))
     )
 
     const repos: RepoSummary[] = summaries.filter((item): item is RepoSummary => item !== null)
@@ -701,9 +811,150 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  let snapshot: DiscoverySnapshot | null = null
+  let discoveryInFlight: Promise<ReposListResult> | null = null
+  let discoveryInFlightForced = false
+  let backgroundRefresh: Promise<void> | null = null
+
+  function rememberDiscovery(result: ReposListResult): void {
+    snapshot = {
+      at: Date.now(),
+      result,
+      bindings: Array.from(workspaceBindingMap),
+      repoWorkspaces: Array.from(repoWorkspaceMap)
+    }
+    // Not awaited: the stored copy only makes the next open faster.
+    void Promise.resolve()
+      .then(() => orca.storage.set(REPO_CACHE_KEY, JSON.parse(JSON.stringify(snapshot))))
+      .catch(() => undefined)
+  }
+
+  /** The last discovery: this process's, else the one a previous run stored. */
+  async function loadSnapshot(): Promise<DiscoverySnapshot | null> {
+    if (snapshot) return snapshot
+    let stored: DiscoverySnapshot | null = null
+    try {
+      stored = parseSnapshot(await orca.storage.get(REPO_CACHE_KEY))
+    } catch {
+      // Optional
+    }
+    if (stored && !snapshot) {
+      snapshot = stored
+      // A restarted worker knows no workspaces yet: restore them, so a workspace switch and
+      // "open file" work before the first discovery finishes.
+      if (workspaceBindingMap.size === 0) {
+        for (const [key, binding] of stored.bindings) workspaceBindingMap.set(key, binding)
+      }
+      if (repoWorkspaceMap.size === 0) {
+        for (const [key, link] of stored.repoWorkspaces) repoWorkspaceMap.set(key, link)
+      }
+    }
+    return snapshot
+  }
+
+  /**
+   * One discovery at a time: a caller that arrives while one runs shares its result. A forced
+   * call never settles for an unforced run; it waits for that one, then runs its own.
+   */
+  function discoverRepos(forceHosts = false): Promise<ReposListResult> {
+    if (discoveryInFlight && (discoveryInFlightForced || !forceHosts)) return discoveryInFlight
+    const previous = discoveryInFlight
+    const run = (async () => {
+      if (previous) await previous.catch(() => undefined)
+      const result = await runDiscovery(forceHosts)
+      rememberDiscovery(result)
+      return result
+    })()
+    discoveryInFlight = run
+    discoveryInFlightForced = forceHosts
+    const clear = (): void => {
+      if (discoveryInFlight === run) discoveryInFlight = null
+    }
+    run.then(clear, clear)
+    return run
+  }
+
+  /** A discovery that starts after the caller's change to storage, never one already running. */
+  async function discoverAfterChange(): Promise<ReposListResult> {
+    const running = discoveryInFlight
+    if (running) {
+      await running.catch(() => undefined)
+      if (discoveryInFlight === running) discoveryInFlight = null
+    }
+    return discoverRepos(false)
+  }
+
+  /** Runs a discovery nobody waits for, and tells the panel when its list has changed. */
+  function refreshInBackground(): void {
+    if (backgroundRefresh) return
+    backgroundRefresh = discoverRepos(false)
+      .then((result) => {
+        orca.panels.post('repos.updated', {
+          reason: 'discovered',
+          activeWorkspaceId: result.activeWorkspaceId,
+          activeRepoId: result.activeRepoId
+        })
+      })
+      .catch((err) => {
+        orca.log(`background discovery failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      .finally(() => {
+        backgroundRefresh = null
+      })
+  }
+
+  /**
+   * A repo list as of now: the workspace focused at this moment, and the repo that belongs to it.
+   * Why not the discovery's own answer: a discovery can take seconds and is shared by every
+   * caller that arrives while it runs, so the workspace it saw when it started may no longer be
+   * the focused one. Answering with that would leave the panel on the repo the person just left.
+   */
+  async function withCurrentWorkspace(result: ReposListResult): Promise<ReposListResult> {
+    const active = await readActiveWorkspace()
+    // Orca did not say: keep what the discovery found rather than answer "no workspace".
+    if (active.id === null && active.name === null) return result
+    const binding = resolveActiveBinding(active.id, active.name)
+    return {
+      ...result,
+      activeWorkspaceId: active.id,
+      activeWorkspaceName: active.name,
+      activeRepoId: binding?.directRepoId ?? null,
+      activeFolderRepoIds: binding?.folderRepoIds ?? []
+    }
+  }
+
+  /**
+   * The cached repo list with the current workspace and settings, or null when there is no
+   * cache. When the cache is not recent, a discovery starts in the background and the result is
+   * marked `stale`: the panel shows it now and is told (`repos.updated`) when the new one is in.
+   */
+  async function serveCached(revalidate: boolean): Promise<ReposListResult | null> {
+    const cached = await loadSnapshot()
+    if (!cached) return null
+    const age = Date.now() - cached.at
+    // Why `revalidate` can be off: the panel's answer to `discovered` must never start another
+    // discovery, or a slow panel would keep the worker discovering in a loop.
+    const stale = revalidate && (age < 0 || age >= REPO_CACHE_FRESH_MS)
+    if (stale) refreshInBackground()
+    const [settings, current] = await Promise.all([
+      readSettings(),
+      withCurrentWorkspace(cached.result)
+    ])
+    return { ...current, settings, stale }
+  }
+
   disposables = [
     orca.panels.handle('repos.list', async (input) => {
-      return discoverRepos(Boolean(input?.refresh))
+      if (input?.refresh) {
+        // The refresh button: try unreachable hosts again and re-read Orca's host list.
+        clearUnreachableSshHosts()
+        return withCurrentWorkspace(await discoverRepos(true))
+      }
+      if (input?.stale) {
+        const cached = await serveCached(input.revalidate !== false)
+        if (cached) return cached
+      }
+      return withCurrentWorkspace(await discoverRepos(false))
     }),
 
     orca.panels.handle('repos.add', async (input) => {
@@ -723,7 +974,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const existing = await getCustomRepos()
       const next = Array.from(new Set([...existing, repoId]))
       await setCustomRepos(next)
-      const list = await discoverRepos(false)
+      const list = await discoverAfterChange()
       const repo =
         list.repos.find((r) => r.id === repoId) ??
         (await getRepoSummary(root, {
@@ -741,7 +992,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const existing = await getCustomRepos()
       const next = existing.filter((id) => id !== targetId)
       await setCustomRepos(next)
-      const list = await discoverRepos(false)
+      const list = await discoverAfterChange()
       return { repos: list.repos }
     }),
 
@@ -761,7 +1012,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         pinned = true
       }
       await setPinnedRepos(Array.from(set))
-      const list = await discoverRepos(false)
+      const list = await discoverAfterChange()
       return { pinned, repos: list.repos }
     }),
 
@@ -870,23 +1121,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.events.on('workspace.changed', (payload) => {
       const wsId = payload?.context?.workspaceId ?? null
       const wsName = payload?.context?.displayName ?? null
-      let binding = wsId ? workspaceBindingMap.get(wsId) : undefined
-      if (!binding && wsId) {
-        for (const [key, b] of workspaceBindingMap) {
-          if (wsId.endsWith(key) || key.endsWith(wsId)) {
-            binding = b
-            break
-          }
-        }
-      }
-      if (!binding && wsName) {
-        for (const b of workspaceBindingMap.values()) {
-          if (b.name === wsName && b.directRepoId) {
-            binding = b
-            break
-          }
-        }
-      }
+      const binding = resolveActiveBinding(wsId, wsName)
       orca.panels.post('repos.updated', {
         reason: 'workspace-changed',
         activeWorkspaceId: wsId,
@@ -918,6 +1153,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
     })
   ]
+
+  // Restore the last discovery's workspace bindings before the first event needs them.
+  void loadSnapshot()
 }
 
 export async function deactivate(): Promise<void> {

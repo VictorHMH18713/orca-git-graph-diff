@@ -1,3 +1,5 @@
+import type { LanguageSetting } from './i18n'
+
 export type RepoSource = 'orca-project' | 'orca-workspace' | 'scanned' | 'custom'
 
 export interface RepoTarget {
@@ -35,7 +37,12 @@ export interface RepoSummary extends RepoTarget {
   lastCommitTime: number | null
   /** Present if the remote host was unreachable during refresh */
   error?: string
+  /** Set when `error` is the worker's generic fallback, not real output: the panel translates it */
+  errorCode?: RemoteErrorCode
 }
+
+/** Why a remote call failed, when the worker has no better message than a generic one */
+export type RemoteErrorCode = 'ssh-unreachable'
 
 export interface PluginSettings {
   scanDirs: string
@@ -43,6 +50,8 @@ export interface PluginSettings {
   maxCommits: number
   defaultDiffMode: 'unified' | 'split'
   showRemoteBranches: boolean
+  /** Panel language: `auto` follows Orca's UI language */
+  language: LanguageSetting
 }
 
 export type RefKind = 'head' | 'branch' | 'remote' | 'tag'
@@ -161,6 +170,8 @@ export interface PathSuggestResult {
   sshHost: string | null
   entries: PathSuggestion[]
   error?: string
+  /** Set when `error` is the worker's generic fallback: the panel translates it */
+  errorCode?: RemoteErrorCode
 }
 
 export interface ReposListResult {
@@ -173,12 +184,19 @@ export interface ReposListResult {
   activeWorkspaceId: string | null
   activeWorkspaceName: string | null
   settings: PluginSettings
+  /** True for a cached list served while a new discovery runs; `repos.updated` follows it */
+  stale?: boolean
 }
 
 declare module 'orca' {
   interface PluginRequests {
     'repos.list': {
-      input: { refresh?: boolean } | undefined
+      /**
+       * `refresh`: discover again from scratch, retrying unreachable hosts.
+       * `stale`: answer at once from the last discovery when there is one. Unless that one is
+       * recent or `revalidate` is false, a new discovery then runs in the background.
+       */
+      input: { refresh?: boolean; stale?: boolean; revalidate?: boolean } | undefined
       output: ReposListResult
     }
     'repos.add': {
@@ -244,7 +262,8 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'repos.updated': {
-      reason: 'workspace-changed' | 'settings-changed' | 'manual-refresh'
+      /** `discovered`: the discovery behind a `stale` list finished */
+      reason: 'workspace-changed' | 'settings-changed' | 'manual-refresh' | 'discovered'
       activeWorkspaceId: string | null
       activeRepoId: string | null
     }
