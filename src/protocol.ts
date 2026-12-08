@@ -184,12 +184,19 @@ export interface ReposListResult {
   activeWorkspaceId: string | null
   activeWorkspaceName: string | null
   settings: PluginSettings
+  /** True for a cached list served while a new discovery runs; `repos.updated` follows it */
+  stale?: boolean
 }
 
 declare module 'orca' {
   interface PluginRequests {
     'repos.list': {
-      input: { refresh?: boolean } | undefined
+      /**
+       * `refresh`: discover again from scratch, retrying unreachable hosts.
+       * `stale`: answer at once from the last discovery when there is one. Unless that one is
+       * recent or `revalidate` is false, a new discovery then runs in the background.
+       */
+      input: { refresh?: boolean; stale?: boolean; revalidate?: boolean } | undefined
       output: ReposListResult
     }
     'repos.add': {
@@ -255,7 +262,8 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'repos.updated': {
-      reason: 'workspace-changed' | 'settings-changed' | 'manual-refresh'
+      /** `discovered`: the discovery behind a `stale` list finished */
+      reason: 'workspace-changed' | 'settings-changed' | 'manual-refresh' | 'discovered'
       activeWorkspaceId: string | null
       activeRepoId: string | null
     }

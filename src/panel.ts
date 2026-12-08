@@ -1523,41 +1523,75 @@ function pickTargetRepoId(options: {
   return repos[0]?.id ?? null
 }
 
-/** Why the refresh icon is spinning; it stops once neither is left. */
-const busy = { repoLoads: 0, log: false }
-
-function renderBusy(): void {
-  els.refreshBtn.classList.toggle('spinning', busy.repoLoads > 0 || busy.log)
-}
+/** Why the refresh icon is spinning; it stops once none of these is left. */
+const busy = { repoLoads: 0, log: false, discovery: false }
+let discoveryTimer: number | null = null
+/** After a cached list that lacked the focused workspace's repo: follow it once discovery is in. */
+let followAfterDiscovery = false
+/**
+ * Counts the attempts to follow the focused workspace. Only the newest may move the selection:
+ * an answer to an older request describes an older focus, and must not pull the panel back.
+ */
+let followEpoch = 0
 
 /** The settings a commit log is loaded with; a log loaded under another key is out of date. */
 function logSettingsKey(): string {
   return `${state.settings?.maxCommits ?? ''}|${state.includeRemotes}`
 }
 
-async function loadRepos(
-  options: { preserveSelection?: boolean; preferActiveWorkspace?: boolean; forceRefresh?: boolean } = {},
-  retryCount = 0
-): Promise<void> {
+function renderBusy(): void {
+  els.refreshBtn.classList.toggle('spinning', busy.repoLoads > 0 || busy.log || busy.discovery)
+}
+
+/** Spins while the worker's background discovery runs; gives up if it never reports back. */
+function setDiscoveryBusy(on: boolean): void {
+  if (discoveryTimer !== null) window.clearTimeout(discoveryTimer)
+  discoveryTimer = on ? window.setTimeout(() => setDiscoveryBusy(false), 45_000) : null
+  busy.discovery = on
+  renderBusy()
+}
+
+interface LoadReposOptions {
+  preserveSelection?: boolean
+  preferActiveWorkspace?: boolean
+  /** Discover from scratch (the default); false shares a discovery that is already running */
+  forceRefresh?: boolean
+  /** Show the worker's cached list now; `repos.updated` (`discovered`) follows when it was old */
+  allowStale?: boolean
+  /** With `allowStale`: never start a discovery for this request (the answer to `discovered`) */
+  cacheOnly?: boolean
+  /** Leave the open repo's commit log as it is when the selection does not change */
+  keepLog?: boolean
+}
+
+async function loadRepos(options: LoadReposOptions = {}, retryCount = 0): Promise<void> {
   const preserveSelection = options.preserveSelection ?? true
   const preferActiveWorkspace = options.preferActiveWorkspace ?? state.followWorkspace
+  const epoch = preferActiveWorkspace ? ++followEpoch : followEpoch
   busy.repoLoads += 1
   renderBusy()
 
-  // A refresh that keeps the open repo (the Refresh button, a settings change): discovery can
-  // take seconds and that repo's log does not depend on it, so reload the log now rather than
-  // after the list comes back. Requests that may switch repo still wait for the list.
+  // A full discovery can take seconds, and the open repo's log does not depend on it: reload the
+  // log now instead of after the list comes back.
   let earlyLogRepoId: string | null = null
   const earlyLogSettings = logSettingsKey()
-  if (options.forceRefresh && preserveSelection && !preferActiveWorkspace && retryCount === 0 && getSelectedRepo()) {
+  if (!options.allowStale && preserveSelection && retryCount === 0 && getSelectedRepo()) {
     earlyLogRepoId = state.selectedRepoId
     void loadLog(false)
   }
 
   try {
-    const res = await orca.plugin.request('repos.list', {
-      refresh: options.forceRefresh ?? true
-    })
+    const res = await orca.plugin.request(
+      'repos.list',
+      options.allowStale
+        ? { stale: true, revalidate: !options.cacheOnly }
+        : { refresh: options.forceRefresh ?? true }
+    )
+    if (res.stale) {
+      setDiscoveryBusy(true)
+    } else if (!options.allowStale || options.cacheOnly) {
+      setDiscoveryBusy(false)
+    }
     state.repos = res.repos
     state.sshHosts = res.sshHosts
     state.activeRepoId = res.activeRepoId
@@ -1576,14 +1610,26 @@ async function loadRepos(
     const savedLastRaw = await orca.storage.get(STORAGE_LAST_REPO).catch(() => null)
     const savedLastId = typeof savedLastRaw === 'string' ? savedLastRaw : null
 
+    // A newer follow (another request, or a workspace switch applied meanwhile) outranks this
+    // answer: take its list, but leave the selection to the newer one.
+    const newest = epoch === followEpoch
     const targetId = pickTargetRepoId({
       repos: res.repos,
       activeRepoId: res.activeRepoId,
       activeFolderRepoIds: res.activeFolderRepoIds,
-      preferActiveWorkspace,
-      preserveSelection,
+      preferActiveWorkspace: preferActiveWorkspace && newest,
+      preserveSelection: preserveSelection || !newest,
       savedLastId
     })
+
+    // The cached list may predate the focused workspace: remember to follow it once discovery
+    // reports back, instead of leaving the panel on another repo.
+    if (res.stale) {
+      followAfterDiscovery =
+        preferActiveWorkspace &&
+        !res.repos.some((r) => r.id === res.activeRepoId) &&
+        !res.repos.some((r) => res.activeFolderRepoIds.includes(r.id))
+    }
 
     const switchedRepo = targetId !== state.selectedRepoId
     renderSshHostSelect()
@@ -1594,8 +1640,11 @@ async function loadRepos(
       state.selectedRepoId = targetId
       renderRepoHeader()
       if (!els.repoPopover.classList.contains('hidden')) renderRepoList()
-      // The early reload stands unless this list brought settings the log depends on.
-      const logIsCurrent = earlyLogRepoId === targetId && earlyLogSettings === logSettingsKey()
+      const logIsCurrent =
+        // The early reload stands unless this list brought settings the log depends on.
+        (earlyLogRepoId === targetId && earlyLogSettings === logSettingsKey()) ||
+        (options.keepLog && (state.logData !== null || state.loadingLog)) ||
+        (options.allowStale && state.loadingLog)
       if (!logIsCurrent) await loadLog(false)
     } else {
       state.selectedRepoId = null
@@ -2118,7 +2167,7 @@ function bindEvents(): void {
     renderFollowButton()
     if (state.followWorkspace) {
       showToast(t('follow.onToast'))
-      void loadRepos({ preserveSelection: false, preferActiveWorkspace: true, forceRefresh: false })
+      void loadRepos({ preserveSelection: false, preferActiveWorkspace: true, allowStale: true })
     } else {
       showToast(t('follow.offToast'))
     }
@@ -2273,12 +2322,26 @@ function bindEvents(): void {
 
   // Worker notifications (including instant workspace switch!)
   orca.plugin.on('repos.updated', (payload) => {
+    if (payload.reason === 'discovered') {
+      // The discovery behind a cached list finished: take the new list, keep what is on screen.
+      const follow = followAfterDiscovery && state.followWorkspace
+      followAfterDiscovery = false
+      void loadRepos({
+        preserveSelection: true,
+        preferActiveWorkspace: follow,
+        allowStale: true,
+        cacheOnly: true,
+        keepLog: true
+      })
+      return
+    }
     if (payload.reason === 'workspace-changed') {
       if (!state.followWorkspace) return
       // Fast-path: if worker already knows the exact repo for the new conversation and we have it loaded, switch instantly!
       if (payload.activeRepoId && state.repos.some((r) => r.id === payload.activeRepoId)) {
         state.activeRepoId = payload.activeRepoId
         state.activeWorkspaceId = payload.activeWorkspaceId
+        followEpoch += 1
         if (state.selectedRepoId !== payload.activeRepoId) {
           void selectRepo(payload.activeRepoId)
         }
@@ -2288,7 +2351,7 @@ function bindEvents(): void {
       void loadRepos({
         preserveSelection: false,
         preferActiveWorkspace: true,
-        forceRefresh: false
+        allowStale: true
       })
       return
     }
@@ -2308,7 +2371,7 @@ function bindEvents(): void {
     void loadRepos({
       preserveSelection: false,
       preferActiveWorkspace: true,
-      forceRefresh: false
+      allowStale: true
     })
   })
 
@@ -2364,10 +2427,12 @@ async function init(): Promise<void> {
     // Optional
   }
 
+  // The worker answers from its last discovery when it has one, so the graph shows at once;
+  // it then discovers again in the background and posts `repos.updated` (`discovered`).
   await loadRepos({
     preserveSelection: false,
     preferActiveWorkspace: state.followWorkspace,
-    forceRefresh: true
+    allowStale: true
   })
 }
 

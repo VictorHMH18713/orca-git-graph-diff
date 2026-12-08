@@ -187,11 +187,52 @@ function sshFailure(
   return text ? { error: text } : { error: fallback, errorCode: 'ssh-unreachable' }
 }
 
+/** How long a failed SSH connection is remembered before the host is tried again. */
+const SSH_UNREACHABLE_TTL_MS = 30_000
+/** ssh exits 255 for its own failures; these messages mean the host itself cannot be reached. */
+const SSH_UNREACHABLE_PATTERN =
+  /timed out|could not resolve hostname|connection refused|no route to host|network is unreachable|host key verification failed|permission denied \(/i
+
+const unreachableSshHosts = new Map<string, { until: number; stderr: string }>()
+
+/**
+ * A host that just failed to connect is not retried for a short while: every probe to an
+ * unreachable host waits out the connect timeout, and discovery makes many of them.
+ */
+function knownUnreachable(sshHost: string): string | null {
+  const entry = unreachableSshHosts.get(sshHost)
+  if (!entry) return null
+  if (entry.until <= Date.now()) {
+    unreachableSshHosts.delete(sshHost)
+    return null
+  }
+  return entry.stderr
+}
+
+function noteSshResult(sshHost: string, exitCode: number, stderr: string): void {
+  if (exitCode === 0) {
+    unreachableSshHosts.delete(sshHost)
+  } else if (exitCode === 255 && SSH_UNREACHABLE_PATTERN.test(stderr)) {
+    unreachableSshHosts.set(sshHost, { until: Date.now() + SSH_UNREACHABLE_TTL_MS, stderr })
+  }
+}
+
+/** Forget unreachable hosts, so the next command tries them again (the refresh button). */
+export function clearUnreachableSshHosts(): void {
+  unreachableSshHosts.clear()
+}
+
 export function runSshCommand(
   sshHost: string,
   remoteCommand: string,
   options?: { allowNonZero?: boolean; timeoutMs?: number }
 ): Promise<GitExecResult> {
+  const unreachable = knownUnreachable(sshHost)
+  if (unreachable !== null) {
+    return options?.allowNonZero
+      ? Promise.resolve({ stdout: '', stderr: unreachable, exitCode: 255 })
+      : Promise.reject(new Error(unreachable.trim() || 'ssh command failed'))
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       'ssh',
@@ -204,10 +245,12 @@ export function runSshCommand(
       },
       (err, stdout, stderr) => {
         if (!err) {
+          noteSshResult(sshHost, 0, '')
           resolvePromise({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 })
           return
         }
         const exitCode = typeof err.code === 'number' ? err.code : 1
+        noteSshResult(sshHost, exitCode, stderr ?? '')
         if (options?.allowNonZero) {
           resolvePromise({ stdout: stdout ?? '', stderr: stderr ?? err.message, exitCode })
           return
@@ -268,6 +311,9 @@ function runSshCommandBuffer(
   remoteCommand: string,
   timeoutMs = SSH_TIMEOUT_MS
 ): Promise<{ stdout: Buffer; exitCode: number }> {
+  if (knownUnreachable(sshHost) !== null) {
+    return Promise.resolve({ stdout: Buffer.alloc(0), exitCode: 255 })
+  }
   return new Promise((resolvePromise) => {
     execFile(
       'ssh',
@@ -404,9 +450,9 @@ const LOCAL_PROBE_CONCURRENCY = 8
 const REMOTE_ROOTS_PER_ROUND_TRIP = 40
 
 /**
- * `resolveGitRoot` for many paths on one host, with the same answers. Remote paths are resolved
- * in a single SSH round-trip per batch instead of one each, which also keeps the plugin well
- * under OpenSSH's per-connection session limit.
+ * `resolveGitRoot` for many paths on one host. Remote paths are resolved in a single SSH
+ * round-trip per batch instead of one each, which also keeps the plugin well under OpenSSH's
+ * per-connection session limit.
  */
 export async function resolveGitRoots(
   paths: readonly string[],
@@ -696,7 +742,7 @@ function unreachableSummary(repoPath: string, meta: RepoSummaryMeta, stderr: str
 /** Status, a marker, then the last commit time: one repo's summary in a single remote command. */
 function remoteSummarySnippet(repoPath: string): string {
   const qPath = shellQuoteRemotePath(repoPath)
-  return `LC_ALL=C git -C ${qPath} -c core.quotepath=false status --porcelain=v2 --branch; printf '\\n${SUMMARY_TIME_MARKER}\\n'; LC_ALL=C git -C ${qPath} log -1 --format=%ct 2>/dev/null || true`
+  return `LC_ALL=C GIT_OPTIONAL_LOCKS=0 git -C ${qPath} -c core.quotepath=false status --porcelain=v2 --branch; printf '\\n${SUMMARY_TIME_MARKER}\\n'; LC_ALL=C git -C ${qPath} log -1 --format=%ct 2>/dev/null || true`
 }
 
 function splitSummaryOutput(output: string): { statusOut: string; timeOut: string } | null {
@@ -719,8 +765,12 @@ export async function getRepoSummary(repoPath: string, meta: RepoSummaryMeta): P
     return summaryFromGit(repoPath, meta, split?.statusOut ?? res.stdout, split?.timeOut ?? '')
   }
 
+  // Why no optional locks: this status runs in the background for every listed repo, and must not
+  // hold `index.lock` while the person or an agent is committing in one of them.
   const [statusRes, timeRes] = await Promise.all([
-    runGit(repoPath, ['status', '--porcelain=v2', '--branch'], { allowNonZero: true }),
+    runGit(repoPath, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch'], {
+      allowNonZero: true
+    }),
     runGit(repoPath, ['log', '-1', '--format=%ct'], { allowNonZero: true })
   ])
   return summaryFromGit(repoPath, meta, statusRes.stdout, timeRes.stdout)
