@@ -205,11 +205,7 @@ body {
 }
 
 .repo-picker-btn {
-  /* Columns share the width fairly: each takes what its text needs, and when space runs out the
-     long ones (repo name, branch, host) are cut back to an equal share instead of one vanishing. */
-  display: inline-grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, auto);
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   max-width: 100%;
@@ -236,6 +232,19 @@ body {
   display: inline-flex;
   color: var(--orca-muted-foreground);
   flex-shrink: 0;
+}
+
+/* The labels that may be shortened (host, repo name, branch). They share the width fairly: each
+   takes what its text needs, and when space runs out the long ones are cut back to an equal share
+   instead of one vanishing. The icon, change counter and arrow sit outside and keep their size. */
+.repo-picker-labels {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, auto);
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .repo-picker-host {
@@ -284,6 +293,7 @@ html.dark .repo-picker-host {
   font-weight: 600;
   color: var(--gg-status-m);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chevron {
@@ -306,9 +316,35 @@ html.dark .repo-picker-host {
   }
 }
 
-/* Very narrow sidebar: drop the decorative repo icon so the name and branch get its space. */
+/* Very narrow sidebar: everything stays on one line, so free up room for the repo name. The
+   decorative repo icon goes, the buttons sit closer together, and the branch filter may shrink. */
 @media (max-width: 320px) {
   .repo-icon {
+    display: none;
+  }
+
+  .topbar-actions {
+    gap: 0;
+  }
+
+  .topbar-actions .btn-sm {
+    padding: 3px 5px;
+  }
+
+  .filterbar .branch-select {
+    flex: 0 1 auto;
+    min-width: 64px;
+  }
+
+  .filterbar .search-wrap {
+    min-width: 34px;
+  }
+}
+
+/* Narrower still, there is room for one label only: keep the repo name and drop the branch tag
+   (the graph below still marks the current branch). */
+@media (max-width: 240px) {
+  .repo-picker-branch {
     display: none;
   }
 }
