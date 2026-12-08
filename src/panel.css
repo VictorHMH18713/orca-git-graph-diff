@@ -220,6 +220,8 @@ body {
   font-weight: 500;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .repo-picker-btn:hover {
@@ -232,6 +234,19 @@ body {
   flex-shrink: 0;
 }
 
+/* The labels that may be shortened (host, repo name, branch). They share the width fairly: each
+   takes what its text needs, and when space runs out the long ones are cut back to an equal share
+   instead of one vanishing. The icon, change counter and arrow sit outside and keep their size. */
+.repo-picker-labels {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, auto);
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
 .repo-picker-host {
   padding: 1px 5px;
   border-radius: 4px;
@@ -241,7 +256,7 @@ body {
   font-family: var(--orca-font-mono, monospace);
   font-size: 10.5px;
   font-weight: 600;
-  flex-shrink: 0;
+  min-width: 0;
   max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -253,6 +268,7 @@ html.dark .repo-picker-host {
 }
 
 .repo-picker-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -269,7 +285,7 @@ html.dark .repo-picker-host {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .repo-picker-dirty {
@@ -277,6 +293,7 @@ html.dark .repo-picker-host {
   font-weight: 600;
   color: var(--gg-status-m);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chevron {
@@ -290,6 +307,46 @@ html.dark .repo-picker-host {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* Narrow sidebar: show the Follow / Compare buttons as icons (their tooltips keep the text). */
+@media (max-width: 420px) {
+  .topbar-actions .btn > span {
+    display: none;
+  }
+}
+
+/* Very narrow sidebar: everything stays on one line, so free up room for the repo name. The
+   decorative repo icon goes, the buttons sit closer together, and the branch filter may shrink. */
+@media (max-width: 320px) {
+  .repo-icon {
+    display: none;
+  }
+
+  .topbar-actions {
+    gap: 0;
+  }
+
+  .topbar-actions .btn-sm {
+    padding: 3px 5px;
+  }
+
+  .filterbar .branch-select {
+    flex: 0 1 auto;
+    min-width: 64px;
+  }
+
+  .filterbar .search-wrap {
+    min-width: 34px;
+  }
+}
+
+/* Narrower still, there is room for one label only: keep the repo name and drop the branch tag
+   (the graph below still marks the current branch). */
+@media (max-width: 240px) {
+  .repo-picker-branch {
+    display: none;
+  }
 }
 
 .spinning svg {
@@ -1078,16 +1135,43 @@ html.dark .repo-host-pill {
   overflow: hidden;
 }
 
+/* The `--gg-files-*` variables are set on the detail body once the person drags the handle. */
 .files-pane {
-  width: 215px;
-  min-width: 150px;
-  max-width: 42%;
-  border-right: 1px solid var(--orca-border);
+  width: var(--gg-files-width, 215px);
+  min-width: var(--gg-files-min-width, 150px);
+  max-width: var(--gg-files-max-width, 42%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--orca-card);
   flex-shrink: 0;
+}
+
+/* Drag handle between the file list and the diff; it also draws the line between them.
+   Beside each other it is a vertical strip; stacked (narrow sidebar, below) a horizontal one. */
+.files-resizer {
+  flex: 0 0 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  background: var(--orca-card);
+  border-right: 1px solid var(--orca-border);
+  touch-action: none;
+}
+
+/* Same grip as the handle between the graph and the details */
+.files-resizer::after {
+  content: '';
+  width: 3px;
+  height: 34px;
+  border-radius: 2px;
+  background: var(--orca-border);
+}
+
+.files-resizer:hover::after,
+.files-resizer.dragging::after {
+  background: var(--orca-muted-foreground);
 }
 
 .files-header {
@@ -1422,9 +1506,22 @@ html.dark .repo-host-pill {
 
   .files-pane {
     width: 100%;
+    min-width: 0;
     max-width: 100%;
-    height: 148px;
+    height: var(--gg-files-height, 148px);
+    min-height: 56px;
+    max-height: calc(100% - 90px);
+  }
+
+  .files-resizer {
+    cursor: row-resize;
     border-right: none;
+    border-top: 1px solid var(--orca-border);
     border-bottom: 1px solid var(--orca-border);
+  }
+
+  .files-resizer::after {
+    width: 34px;
+    height: 3px;
   }
 }

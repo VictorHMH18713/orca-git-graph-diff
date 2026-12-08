@@ -12,7 +12,7 @@
   "repository": "https://github.com/VictorHMH18713/orca-git-graph-diff",
   "homepage": "https://github.com/VictorHMH18713/orca-git-graph-diff",
   "engines": {
-    "orca": ">=1.4.274"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -42,7 +42,8 @@
           "mode": "stroke"
         },
         "entry": "src/panel.html",
-        "ui": "html"
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "commands": [
@@ -105,6 +106,32 @@
         "enumLabels": [
           "Unified",
           "Side-by-Side (Split)"
+        ]
+      },
+      {
+        "key": "diffFontSize",
+        "title": "Diff Font Size",
+        "description": "Font size of the diff view, in pixels (9 to 20). 0 follows Orca's editor font size.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 20
+      },
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Language of the Git Graph Diff panel. \"Follow Orca\" uses Orca's interface language when a translation exists and English otherwise.",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh-CN"
+        ],
+        "enumLabels": [
+          "Follow Orca",
+          "English",
+          "简体中文"
         ]
       },
       {
