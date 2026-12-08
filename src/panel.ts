@@ -1523,13 +1523,36 @@ function pickTargetRepoId(options: {
   return repos[0]?.id ?? null
 }
 
+/** Why the refresh icon is spinning; it stops once neither is left. */
+const busy = { repoLoads: 0, log: false }
+
+function renderBusy(): void {
+  els.refreshBtn.classList.toggle('spinning', busy.repoLoads > 0 || busy.log)
+}
+
+/** The settings a commit log is loaded with; a log loaded under another key is out of date. */
+function logSettingsKey(): string {
+  return `${state.settings?.maxCommits ?? ''}|${state.includeRemotes}`
+}
+
 async function loadRepos(
   options: { preserveSelection?: boolean; preferActiveWorkspace?: boolean; forceRefresh?: boolean } = {},
   retryCount = 0
 ): Promise<void> {
   const preserveSelection = options.preserveSelection ?? true
   const preferActiveWorkspace = options.preferActiveWorkspace ?? state.followWorkspace
-  els.refreshBtn.classList.add('spinning')
+  busy.repoLoads += 1
+  renderBusy()
+
+  // A refresh that keeps the open repo (the Refresh button, a settings change): discovery can
+  // take seconds and that repo's log does not depend on it, so reload the log now rather than
+  // after the list comes back. Requests that may switch repo still wait for the list.
+  let earlyLogRepoId: string | null = null
+  const earlyLogSettings = logSettingsKey()
+  if (options.forceRefresh && preserveSelection && !preferActiveWorkspace && retryCount === 0 && getSelectedRepo()) {
+    earlyLogRepoId = state.selectedRepoId
+    void loadLog(false)
+  }
 
   try {
     const res = await orca.plugin.request('repos.list', {
@@ -1571,7 +1594,9 @@ async function loadRepos(
       state.selectedRepoId = targetId
       renderRepoHeader()
       if (!els.repoPopover.classList.contains('hidden')) renderRepoList()
-      await loadLog(false)
+      // The early reload stands unless this list brought settings the log depends on.
+      const logIsCurrent = earlyLogRepoId === targetId && earlyLogSettings === logSettingsKey()
+      if (!logIsCurrent) await loadLog(false)
     } else {
       state.selectedRepoId = null
       state.logData = null
@@ -1589,7 +1614,8 @@ async function loadRepos(
     }
     showToast(t('error.loadRepos', { message: msg }))
   } finally {
-    els.refreshBtn.classList.remove('spinning')
+    busy.repoLoads -= 1
+    renderBusy()
   }
 }
 
@@ -1697,7 +1723,8 @@ async function loadLog(append: boolean): Promise<void> {
   } else {
     state.loadingLog = true
     state.logError = null
-    els.refreshBtn.classList.add('spinning')
+    busy.log = true
+    renderBusy()
     renderGraph()
   }
 
@@ -1749,7 +1776,8 @@ async function loadLog(append: boolean): Promise<void> {
     if (seq === logRequestSeq) {
       state.loadingLog = false
       state.loadingMore = false
-      els.refreshBtn.classList.remove('spinning')
+      busy.log = false
+      renderBusy()
       renderGraph()
     }
   }

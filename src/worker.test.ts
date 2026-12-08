@@ -1,9 +1,19 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { makeRepoId, parseRepoId, parseUserRepoInput, shellQuote, shellQuoteRemotePath } from './git'
+import {
+  getRepoSummaries,
+  getRepoSummary,
+  makeRepoId,
+  parseRepoId,
+  parseUserRepoInput,
+  resolveGitRoot,
+  resolveGitRoots,
+  shellQuote,
+  shellQuoteRemotePath
+} from './git'
 import * as main from './worker'
 
 function git(cwd: string, args: string[]): string {
@@ -191,5 +201,105 @@ test('worker discovers repos, tracks active workspace, lists graph log, commit d
     await worker.deactivate()
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('batched root and summary lookups give the same answers as one-at-a-time ones', async () => {
+  // A stand-in `ssh` on PATH: it runs the remote command here, or fails like a dead host.
+  if (process.platform === 'win32') return
+  const { dir } = createTempRepo()
+  const { dir: other } = createTempRepo()
+  const bin = mkdtempSync(join(tmpdir(), 'orca-gg-ssh-'))
+  const callLog = join(bin, 'calls.log')
+  const oldPath = process.env.PATH
+  try {
+    writeFileSync(
+      join(bin, 'ssh'),
+      [
+        '#!/bin/sh',
+        'host=""; cmd=""',
+        'for arg; do host="$cmd"; cmd="$arg"; done',
+        `printf '%s\\n' "$host" >> '${callLog}'`,
+        'if [ "$host" = "dead" ]; then',
+        '  echo "ssh: connect to host dead port 22: Connection timed out" >&2',
+        '  exit 255',
+        'fi',
+        'exec sh -c "$cmd"',
+        ''
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+    process.env.PATH = `${bin}${delimiter}${oldPath ?? ''}`
+    const calls = (host: string): number =>
+      existsSync(callLog)
+        ? readFileSync(callLog, 'utf8')
+            .split('\n')
+            .filter((line) => line === host).length
+        : 0
+
+    const missing = join(dir, 'no-such-folder')
+    const paths = [dir, missing, other, join(other, '.git'), dir]
+
+    // Roots: local and remote, batched against one at a time.
+    for (const host of [null, 'box']) {
+      const before = calls('box')
+      const batched = await resolveGitRoots(paths, host)
+      if (host) assert.equal(calls('box'), before + 1, 'one SSH round-trip for all remote paths')
+      assert.equal(batched.size, 4)
+      for (const p of new Set(paths)) {
+        assert.equal(batched.get(p), await resolveGitRoot(p, host), `${host ?? 'local'} root of ${p}`)
+      }
+      assert.equal(batched.get(missing), null)
+      assert.ok(batched.get(dir))
+    }
+
+    // Summaries: local and remote, batched against one at a time, in the input order.
+    const top = git(dir, ['rev-parse', '--show-toplevel'])
+    const otherTop = git(other, ['rev-parse', '--show-toplevel'])
+    const meta = (sshHost: string | null, name?: string) => ({
+      name,
+      source: 'custom' as const,
+      workspaceId: null,
+      sshHost,
+      isCustom: true,
+      isPinned: false
+    })
+    const items = [
+      { path: top, meta: meta(null, 'local one') },
+      { path: top, meta: meta('box', 'remote one') },
+      { path: missing, meta: meta('box') },
+      { path: otherTop, meta: meta('box', 'remote two') },
+      { path: otherTop, meta: meta(null) }
+    ]
+    const before = calls('box')
+    const batched = await getRepoSummaries(items)
+    assert.equal(calls('box'), before + 1, 'one SSH round-trip for all repos on a host')
+    assert.equal(batched.length, items.length)
+    for (const [index, item] of items.entries()) {
+      assert.deepEqual(batched[index], await getRepoSummary(item.path, item.meta), `summary ${index}`)
+    }
+    assert.equal(batched[1]?.id, makeRepoId(top, 'box'))
+    assert.equal(batched[1]?.branch, 'main')
+    assert.equal(batched[1]?.unstagedCount, 1)
+    assert.equal(batched[1]?.untrackedCount, 1)
+
+    // An unreachable host: every repo on it is reported offline, as before.
+    const dead = await getRepoSummaries([
+      { path: '/srv/a', meta: meta('dead') },
+      { path: '/srv/b', meta: meta('dead') }
+    ])
+    for (const [index, path] of ['/srv/a', '/srv/b'].entries()) {
+      assert.deepEqual(dead[index], await getRepoSummary(path, meta('dead')))
+      assert.equal(dead[index]?.branch, '')
+      assert.ok(dead[index]?.error?.includes('timed out'))
+    }
+    const deadRoots = await resolveGitRoots(['/srv/a', '/srv/b'], 'dead')
+    assert.equal(deadRoots.get('/srv/a'), null)
+    assert.equal(deadRoots.get('/srv/b'), null)
+  } finally {
+    process.env.PATH = oldPath
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(other, { recursive: true, force: true })
+    rmSync(bin, { recursive: true, force: true })
   }
 })

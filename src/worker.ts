@@ -6,6 +6,7 @@ import {
   getCompareSummary,
   getDiff,
   getGitLog,
+  getRepoSummaries,
   getRepoSummary,
   makeRepoId,
   normalizePosixPath,
@@ -13,6 +14,7 @@ import {
   parseUserRepoInput,
   readSshConfigHosts,
   resolveGitRoot,
+  resolveGitRoots,
   scanDirectoryForRepos,
   scanRemoteDirectoryForRepos,
   suggestDirectories
@@ -287,6 +289,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // Optional
     }
 
+    // Each of these starts the Orca CLI, which is slow to launch: begin now, so they run while
+    // the workspaces and projects below are resolved, and collect the answers in step 2b.
+    const environmentListings = environments.map((env) => ({
+      env,
+      repos: runOrcaCliJson<{ repos?: OrcaCliRepo[] }>(['repo', 'list', '--environment', env.name], 4_500),
+      worktrees: runOrcaCliJson<{ worktrees?: OrcaCliWorktree[] }>(
+        ['worktree', 'list', '--environment', env.name],
+        4_500
+      )
+    }))
+
     const candidates = new Map<string, RepoCandidate>()
     const localFoldersToScan: Array<{ dir: string; workspaceIds: string[] }> = []
     const remoteFoldersToScan: Array<{ sshHost: string; dir: string; workspaceIds: string[] }> = []
@@ -315,7 +328,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       workspaceId: string | null = null,
       workspaceRoot: string | null = null
     ): Promise<string | null> => {
-      const root = await resolveGitRoot(rawPath, sshHost)
+      const root = await cachedResolveGitRoot(rawPath, sshHost)
       if (!root) return null
       const id = makeRepoId(root, sshHost)
       const existing = candidates.get(id)
@@ -340,15 +353,52 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     // Deduplicate remote resolveGitRoot probes across multiple chats sharing the same folder (e.g. fib_simulation)
+    // Lives for this one discovery only: the next discovery probes everything again.
     const rootProbeCache = new Map<string, Promise<string | null>>()
+    const rootKey = (p: string, sshHost: string | null): string => `${sshHost ?? 'local'}::${p}`
+    // A repo root resolves to itself, so asking again about a root we were given needs no probe.
+    const rememberRoot = (root: string | null, sshHost: string | null): string | null => {
+      if (root && !rootProbeCache.has(rootKey(root, sshHost))) {
+        rootProbeCache.set(rootKey(root, sshHost), Promise.resolve(root))
+      }
+      return root
+    }
     const cachedResolveGitRoot = (p: string, sshHost: string | null): Promise<string | null> => {
-      const key = `${sshHost ?? 'local'}::${p}`
+      const key = rootKey(p, sshHost)
       let prom = rootProbeCache.get(key)
       if (!prom) {
-        prom = resolveGitRoot(p, sshHost)
+        prom = resolveGitRoot(p, sshHost).then((root) => rememberRoot(root, sshHost))
         rootProbeCache.set(key, prom)
       }
       return prom
+    }
+    // Resolves many paths before the loops below ask for them one by one: local ones in
+    // parallel, remote ones in a single SSH round-trip per host.
+    const warmRoots = async (
+      items: ReadonlyArray<{ path: string; sshHost: string | null }>
+    ): Promise<void> => {
+      const byHost = new Map<string | null, string[]>()
+      for (const { path, sshHost } of items) {
+        if (rootProbeCache.has(rootKey(path, sshHost))) continue
+        const list = byHost.get(sshHost)
+        if (list) {
+          if (!list.includes(path)) list.push(path)
+        } else {
+          byHost.set(sshHost, [path])
+        }
+      }
+      await Promise.all(
+        Array.from(byHost, async ([sshHost, paths]) => {
+          const pending = resolveGitRoots(paths, sshHost).catch(() => new Map<string, string | null>())
+          for (const path of paths) {
+            rootProbeCache.set(
+              rootKey(path, sshHost),
+              pending.then((roots) => rememberRoot(roots.get(path) ?? null, sshHost))
+            )
+          }
+          await pending
+        })
+      )
     }
 
     const resolveHostForItem = (hostId: string | null | undefined): { ok: boolean; sshHost: string | null } => {
@@ -362,6 +412,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (orca.host.has('workspace.list')) {
       try {
         const wsRes = await orca.host.call('workspace.list')
+        await warmRoots(
+          wsRes.workspaces.flatMap((ws) => {
+            const hostInfo = resolveHostForItem(ws.hostId)
+            if (!ws.path || !hostInfo.ok) return []
+            const sshHost = hostInfo.sshHost
+            return [{ sshHost, path: sshHost ? normalizePosixPath(ws.path) : resolve(ws.path) }]
+          })
+        )
         const localFolderGroup = new Map<string, string[]>()
         const remoteFolderGroup = new Map<string, { sshHost: string; dir: string; workspaceIds: string[] }>()
 
@@ -424,6 +482,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (orca.host.has('project.list')) {
       try {
         const projRes = await orca.host.call('project.list')
+        await warmRoots(
+          projRes.projects.flatMap((proj) => {
+            const hostInfo = resolveHostForItem(proj.hostId)
+            if (!proj.path || !hostInfo.ok) return []
+            const sshHost = hostInfo.sshHost
+            return [{ sshHost, path: sshHost ? normalizePosixPath(proj.path) : resolve(proj.path) }]
+          })
+        )
         for (const proj of projRes.projects) {
           if (!proj.path) continue
           const hostInfo = resolveHostForItem(proj.hostId)
@@ -459,20 +525,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // 2b. Paired remote Orca environments (e.g. SSH-tunneled runtimes like home-wsl2)
     //     Query `orca repo list --environment <name>` & `orca worktree list --environment <name>`
     //     so remote repos & conversations appear automatically even when local workspace.list omits them.
-    if (environments.length > 0) {
+    if (environmentListings.length > 0) {
       await Promise.all(
-        environments.map(async (env) => {
-          const [envReposRes, envWtRes] = await Promise.all([
-            runOrcaCliJson<{ repos?: OrcaCliRepo[] }>(['repo', 'list', '--environment', env.name], 4_500),
-            runOrcaCliJson<{ worktrees?: OrcaCliWorktree[] }>(
-              ['worktree', 'list', '--environment', env.name],
-              4_500
-            )
-          ])
+        environmentListings.map(async ({ env, repos, worktrees }) => {
+          const [envReposRes, envWtRes] = await Promise.all([repos, worktrees])
 
           const sshHost = env.name
           const envRepos = envReposRes?.repos ?? []
           const envWorktrees = envWtRes?.worktrees ?? []
+          await warmRoots(
+            [...envWorktrees, ...envRepos]
+              .filter((item) => Boolean(item.path))
+              .map((item) => ({ sshHost, path: normalizePosixPath(item.path) }))
+          )
 
           for (const wt of envWorktrees) {
             if (!wt.path) continue
@@ -558,6 +623,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (scannedLocal.has(normalized)) continue
       scannedLocal.add(normalized)
       const discovered = scanDirectoryForRepos(normalized, 2, 40)
+      await warmRoots(discovered.map((path) => ({ path, sshHost: null })))
       const primaryWsId = item.workspaceIds[0] ?? null
       for (const repoDir of discovered) {
         const repoId = await addCandidate(
@@ -585,6 +651,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (scannedRemote.has(key)) return
         scannedRemote.add(key)
         const discovered = await scanRemoteDirectoryForRepos(item.sshHost, item.dir, 2, 30)
+        await warmRoots(discovered.map((path) => ({ path, sshHost: item.sshHost })))
         const primaryWsId = item.workspaceIds[0] ?? null
         for (const repoDir of discovered) {
           const repoId = await addCandidate(
@@ -606,6 +673,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
 
     // 4. Custom saved repositories (local + SSH)
+    await warmRoots(customList.map((storedId) => parseRepoId(storedId)))
     await Promise.all(
       customList.map(async (storedId) => {
         const parsed = parseRepoId(storedId)
@@ -665,18 +733,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const activeRepoId = activeBinding?.directRepoId ?? null
     const activeFolderRepoIds = activeBinding?.folderRepoIds ?? []
 
-    // Fetch git summaries in parallel
-    const summaries = await Promise.all(
-      Array.from(candidates.values()).map((cand) =>
-        getRepoSummary(cand.path, {
+    // Fetch git summaries: local repos a few at a time, remote ones in one round-trip per host
+    const summaries = await getRepoSummaries(
+      Array.from(candidates.values()).map((cand) => ({
+        path: cand.path,
+        meta: {
           name: cand.name,
           source: cand.source,
           workspaceId: cand.workspaceId,
           sshHost: cand.sshHost,
           isCustom: customSet.has(cand.id),
           isPinned: pinnedSet.has(cand.id)
-        }).catch(() => null)
-      )
+        }
+      }))
     )
 
     const repos: RepoSummary[] = summaries.filter((item): item is RepoSummary => item !== null)
