@@ -205,7 +205,11 @@ body {
 }
 
 .repo-picker-btn {
-  display: inline-flex;
+  /* Columns share the width fairly: each takes what its text needs, and when space runs out the
+     long ones (repo name, branch, host) are cut back to an equal share instead of one vanishing. */
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, auto);
   align-items: center;
   gap: 6px;
   max-width: 100%;
@@ -220,6 +224,8 @@ body {
   font-weight: 500;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .repo-picker-btn:hover {
@@ -241,7 +247,7 @@ body {
   font-family: var(--orca-font-mono, monospace);
   font-size: 10.5px;
   font-weight: 600;
-  flex-shrink: 0;
+  min-width: 0;
   max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -253,6 +259,7 @@ html.dark .repo-picker-host {
 }
 
 .repo-picker-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -269,7 +276,7 @@ html.dark .repo-picker-host {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .repo-picker-dirty {
@@ -290,6 +297,20 @@ html.dark .repo-picker-host {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* Narrow sidebar: show the Follow / Compare buttons as icons (their tooltips keep the text). */
+@media (max-width: 420px) {
+  .topbar-actions .btn > span {
+    display: none;
+  }
+}
+
+/* Very narrow sidebar: drop the decorative repo icon so the name and branch get its space. */
+@media (max-width: 320px) {
+  .repo-icon {
+    display: none;
+  }
 }
 
 .spinning svg {
