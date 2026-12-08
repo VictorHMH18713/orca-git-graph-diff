@@ -12,7 +12,7 @@
   "repository": "https://github.com/VictorHMH18713/orca-git-graph-diff",
   "homepage": "https://github.com/VictorHMH18713/orca-git-graph-diff",
   "engines": {
-    "orca": ">=1.4.274"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -42,7 +42,8 @@
           "mode": "stroke"
         },
         "entry": "src/panel.html",
-        "ui": "html"
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "commands": [
