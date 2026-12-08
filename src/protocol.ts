@@ -52,6 +52,8 @@ export interface PluginSettings {
   showRemoteBranches: boolean
   /** Panel language: `auto` follows Orca's UI language */
   language: LanguageSetting
+  /** Diff font size in px (9 to 20); 0 follows Orca's editor font size */
+  diffFontSize: number
 }
 
 export type RefKind = 'head' | 'branch' | 'remote' | 'tag'

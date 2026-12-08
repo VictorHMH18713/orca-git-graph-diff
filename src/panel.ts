@@ -33,6 +33,8 @@ const LANE_PAD_X = 11
 const STORAGE_LAST_REPO = 'ui.lastRepoId'
 const STORAGE_DIFF_MODE = 'ui.diffMode'
 const STORAGE_FOLLOW_WS = 'ui.followWorkspace'
+const STORAGE_FILES_WIDTH = 'ui.filesPaneWidth'
+const STORAGE_FILES_HEIGHT = 'ui.filesPaneHeight'
 
 type DetailViewMode = 'none' | 'commit' | 'working' | 'compare'
 type WorkingTreeFilter = 'all' | 'staged' | 'unstaged' | 'untracked'
@@ -162,6 +164,9 @@ const els = {
   graphMoreWrap: $<HTMLDivElement>('graph-more-wrap'),
   graphMoreBtn: $<HTMLButtonElement>('graph-more-btn'),
   paneResizer: $<HTMLDivElement>('pane-resizer'),
+  detailBody: $<HTMLDivElement>('detail-body'),
+  filesPane: $<HTMLElement>('files-pane'),
+  filesResizer: $<HTMLDivElement>('files-resizer'),
 
   detailEmpty: $<HTMLDivElement>('detail-empty'),
   detailContent: $<HTMLDivElement>('detail-content'),
@@ -334,14 +339,41 @@ function getSelectedRepo(): RepoSummary | null {
   return state.repos.find((r) => r.id === state.selectedRepoId) ?? null
 }
 
+/** Orca's editor font size as last reported, and the `diffFontSize` setting (0: follow it). */
+let editorFontSize: number | null = null
+let diffFontSizeSetting = 0
+
 function applyTypography(typo: { fontSize?: number; lineHeight?: number } | null | undefined): void {
   if (!typo) return
-  const root = document.documentElement
   if (typeof typo.fontSize === 'number' && typo.fontSize >= 9 && typo.fontSize <= 24) {
-    const size = Math.min(14, Math.max(10.5, typo.fontSize - 1))
-    root.style.setProperty('--gg-code-font-size', `${size}px`)
-    root.style.setProperty('--gg-code-line-height', `${Math.round(size * 1.5)}px`)
+    editorFontSize = typo.fontSize
+    applyCodeFont()
   }
+}
+
+/** Takes the `diffFontSize` setting as stored; anything outside 9 to 20 means "follow the editor". */
+function setDiffFontSize(value: unknown): void {
+  diffFontSizeSetting = typeof value === 'number' && value >= 9 && value <= 20 ? value : 0
+  applyCodeFont()
+}
+
+/** The diff's font size: the setting when it names one, else a little under the editor's. */
+function applyCodeFont(): void {
+  const root = document.documentElement
+  const size =
+    diffFontSizeSetting > 0
+      ? diffFontSizeSetting
+      : editorFontSize !== null
+        ? Math.min(14, Math.max(10.5, editorFontSize - 1))
+        : null
+  if (size === null) {
+    // Neither is known: back to the stylesheet's own size.
+    root.style.removeProperty('--gg-code-font-size')
+    root.style.removeProperty('--gg-code-line-height')
+    return
+  }
+  root.style.setProperty('--gg-code-font-size', `${size}px`)
+  root.style.setProperty('--gg-code-line-height', `${Math.round(size * 1.5)}px`)
 }
 
 function renderFollowButton(): void {
@@ -1604,6 +1636,7 @@ async function loadRepos(options: LoadReposOptions = {}, retryCount = 0): Promis
       els.remoteCheckbox.checked = state.includeRemotes
       // Also how a changed `language` setting arrives: the worker posts `repos.updated`.
       applyLanguage(parseLanguageSetting(res.settings.language))
+      setDiffFontSize(res.settings.diffFontSize)
     }
     reposLoaded = true
 
@@ -2050,6 +2083,78 @@ function setupResizer(): void {
   els.paneResizer.addEventListener('pointercancel', endDrag)
 }
 
+type FilesSplit = 'width' | 'height'
+
+/** The smallest the file list and the diff may get: beside each other, and stacked. */
+const FILES_SPLIT_LIMITS: Record<FilesSplit, { files: number; diff: number; storage: string }> = {
+  width: { files: 72, diff: 110, storage: STORAGE_FILES_WIDTH },
+  height: { files: 56, diff: 90, storage: STORAGE_FILES_HEIGHT }
+}
+
+/**
+ * The file list's size as a share of the detail area, so it scales with the sidebar. Beside the
+ * diff that is its width, stacked above it (narrow sidebar) its height; each is kept separately,
+ * and the stylesheet's default stands until the person drags.
+ */
+function applyFilesSplit(split: FilesSplit, share: number): void {
+  const percent = `${(Math.max(0.05, Math.min(0.9, share)) * 100).toFixed(2)}%`
+  const style = els.detailBody.style
+  if (split === 'width') {
+    style.setProperty('--gg-files-width', percent)
+    style.setProperty('--gg-files-min-width', `${FILES_SPLIT_LIMITS.width.files}px`)
+    style.setProperty('--gg-files-max-width', `calc(100% - ${FILES_SPLIT_LIMITS.width.diff}px)`)
+  } else {
+    style.setProperty('--gg-files-height', percent)
+  }
+}
+
+/** Dragging the handle between the file list and the diff resizes the two; the split is kept. */
+function setupFilesResizer(): void {
+  let dragging: FilesSplit | null = null
+  let startPos = 0
+  let startSize = 0
+  let share: number | null = null
+
+  els.filesResizer.addEventListener('pointerdown', (e) => {
+    // Stacked when the sidebar is narrow (see the stylesheet), beside each other otherwise.
+    dragging = getComputedStyle(els.detailBody).flexDirection === 'column' ? 'height' : 'width'
+    const rect = els.filesPane.getBoundingClientRect()
+    startPos = dragging === 'height' ? e.clientY : e.clientX
+    startSize = dragging === 'height' ? rect.height : rect.width
+    share = null
+    els.filesResizer.setPointerCapture(e.pointerId)
+    els.filesResizer.classList.add('dragging')
+    document.body.style.cursor = dragging === 'height' ? 'row-resize' : 'col-resize'
+    e.preventDefault()
+  })
+
+  els.filesResizer.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    const body = els.detailBody.getBoundingClientRect()
+    const total = dragging === 'height' ? body.height : body.width
+    if (total <= 0) return
+    const limits = FILES_SPLIT_LIMITS[dragging]
+    const moved = (dragging === 'height' ? e.clientY : e.clientX) - startPos
+    const size = Math.max(limits.files, Math.min(total - limits.diff, startSize + moved))
+    share = size / total
+    applyFilesSplit(dragging, share)
+  })
+
+  const endDrag = (): void => {
+    if (!dragging) return
+    const split = dragging
+    dragging = null
+    els.filesResizer.classList.remove('dragging')
+    document.body.style.cursor = ''
+    if (share !== null) {
+      void orca.storage.set(FILES_SPLIT_LIMITS[split].storage, share).catch(() => {})
+    }
+  }
+
+  els.filesResizer.addEventListener('pointerup', endDrag)
+  els.filesResizer.addEventListener('pointercancel', endDrag)
+}
+
 function bindEvents(): void {
   els.repoPickerBtn.addEventListener('click', (e) => {
     e.stopPropagation()
@@ -2380,6 +2485,7 @@ function bindEvents(): void {
   })
 
   setupResizer()
+  setupFilesResizer()
 }
 
 /* ===========================
@@ -2394,6 +2500,7 @@ async function init(): Promise<void> {
   try {
     const settings = (await orca.settings.get()) as Record<string, unknown> | null
     applyLanguage(parseLanguageSetting(settings?.language))
+    setDiffFontSize(settings?.diffFontSize)
   } catch {
     // Optional: stay on Orca's language
   }
@@ -2413,6 +2520,11 @@ async function init(): Promise<void> {
       state.followWorkspace = savedFollow
     }
     renderFollowButton()
+
+    for (const split of ['width', 'height'] as const) {
+      const saved = await orca.storage.get(FILES_SPLIT_LIMITS[split].storage)
+      if (typeof saved === 'number' && saved > 0 && saved < 1) applyFilesSplit(split, saved)
+    }
 
     const savedMode = await orca.storage.get(STORAGE_DIFF_MODE)
     if (savedMode === 'split' || savedMode === 'unified') {

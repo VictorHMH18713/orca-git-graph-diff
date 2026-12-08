@@ -103,6 +103,7 @@ const zhCN = {
   'graph.noCommitsSub': '当前为初始空仓库，且工作区没有改动',
 
   'resizer.title': '拖动调整高度',
+  'resizer.splitTitle': '拖动调整大小',
 
   'detail.emptyTitle': '选择一个提交或未提交变更',
   'detail.emptySub': '点击上方提交查看改动与 Diff；按住 Cmd/Ctrl 点击两个提交可直接对比',
@@ -260,6 +261,7 @@ const en: Record<MessageKey, string> = {
   'graph.noCommitsSub': 'It is a new, empty repository and the working tree has no changes',
 
   'resizer.title': 'Drag to resize',
+  'resizer.splitTitle': 'Drag to resize',
 
   'detail.emptyTitle': 'Select a commit or the uncommitted changes',
   'detail.emptySub':

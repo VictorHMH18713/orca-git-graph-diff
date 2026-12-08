@@ -255,7 +255,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         maxCommits,
         defaultDiffMode,
         showRemoteBranches,
-        language: parseLanguageSetting(raw?.language)
+        language: parseLanguageSetting(raw?.language),
+        diffFontSize:
+          typeof raw?.diffFontSize === 'number' && raw.diffFontSize >= 9 && raw.diffFontSize <= 20
+            ? raw.diffFontSize
+            : 0
       }
     } catch {
       return {
@@ -264,7 +268,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         maxCommits: 150,
         defaultDiffMode: 'unified',
         showRemoteBranches: true,
-        language: 'auto'
+        language: 'auto',
+        diffFontSize: 0
       }
     }
   }

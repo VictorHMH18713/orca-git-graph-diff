@@ -109,6 +109,15 @@
         ]
       },
       {
+        "key": "diffFontSize",
+        "title": "Diff Font Size",
+        "description": "Font size of the diff view, in pixels (9 to 20). 0 follows Orca's editor font size.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 20
+      },
+      {
         "key": "language",
         "title": "Language",
         "description": "Language of the Git Graph Diff panel. \"Follow Orca\" uses Orca's interface language when a translation exists and English otherwise.",
